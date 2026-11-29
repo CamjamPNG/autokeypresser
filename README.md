@@ -41,6 +41,7 @@ mouse button from a modern, focused desktop workspace.
  * Checks GitHub Releases for updates and can download the Windows installer;
  * Saves reusable profiles;
  * Runs keyboard and mouse actions as reusable sequences;
+ * Gives any saved profile its own global hotkey, so it starts from any app;
  * Hold mode with configurable press duration;
  * Randomized intervals;
  * F12 emergency stop;

@@ -13,7 +13,7 @@ from . import macro, preflight, profiles, themes
 from .profiles import load_profiles, save_profiles
 from . import updater
 
-APP_NAME = "AutoKeyPresser 2.0.7"
+APP_NAME = "AutoKeyPresser 2.0.8"
 
 # The action card labels map one-to-one onto the engine's input_type values.
 INPUT_TYPES = {"Mouse": "mouse", "Keyboard": "keyboard", "Text": "text"}
@@ -290,6 +290,103 @@ def build_hotkey(mod, key):
     return "+".join(parts)
 
 
+class InvalidHotkey(ValueError):
+    """A hotkey is not a combination this build can register."""
+
+
+_HOTKEY_KEY_NAMES = {name.lower(): name for name in HOTKEY_KEYS}
+_HOTKEY_MOD_NAMES = ("Ctrl", "Alt", "Shift")
+
+
+def parse_hotkey(text):
+    """Return the (modifier, key) pair a stored hotkey names.
+
+    The pair is the canonical spelling, so "ctrl+alt+5" and "Alt+Ctrl+5" read as
+    the same combination. Anything outside the keys and modifiers the hotkey
+    picker offers raises InvalidHotkey instead, so a hand-edited file is named
+    rather than registered as a combination nothing can press.
+    """
+    if not isinstance(text, str):
+        raise InvalidHotkey("only text can be a hotkey")
+    parts = [part.strip() for part in text.split("+")]
+    if not all(parts):
+        raise InvalidHotkey("'%s' is not a hotkey like Ctrl+Alt+5" % text)
+    modifiers = set()
+    for part in parts[:-1]:
+        name = part.lower()
+        if name not in ("ctrl", "alt", "shift"):
+            raise InvalidHotkey("'%s' is not a modifier this app can bind" % part)
+        if name in modifiers:
+            raise InvalidHotkey("'%s' is named twice" % part)
+        modifiers.add(name)
+    key = _HOTKEY_KEY_NAMES.get(parts[-1].lower())
+    if key is None:
+        raise InvalidHotkey("'%s' is not a key this app can bind" % parts[-1])
+    ordered = [name for name in _HOTKEY_MOD_NAMES if name.lower() in modifiers]
+    return ("+".join(ordered) or "None", key)
+
+
+def parse_profile_hotkey(text):
+    """As parse_hotkey, but a typed key needs a modifier in front of it.
+
+    A bare letter, digit, or named key as a profile hotkey would fire while the
+    user types anywhere, so it is refused with its own message. A bare function
+    key is the classic global binding and needs no modifier; F12 is still taken,
+    by the emergency stop, which profile_hotkey_plan reports in its own words.
+    """
+    mod, key = parse_hotkey(text)
+    if mod == "None" and _typed_key(key):
+        raise InvalidHotkey(
+            "%s needs a modifier, or it would fire while you type" % key
+        )
+    return mod, key
+
+
+def _typed_key(key):
+    """True for a key a person types as text, rather than a function key."""
+    return not (key.startswith("F") and key[1:].isdigit())
+
+
+def hotkey_label(mod, key):
+    """The way a (modifier, key) pair reads in a message or a field."""
+    return key if mod in (None, "", "None") else "%s+%s" % (mod, key)
+
+
+def profile_hotkey_plan(toggle_combo, profiles_data):
+    """Return (bindings, notices) for the hotkeys the saved profiles store.
+
+    bindings maps a pynput combination to the profile that owns it. A stored
+    value this build cannot parse, or one already claimed by the quick-toggle
+    hotkey, by F12, or by an earlier profile in name order, is left out of
+    bindings and described in notices, so one bad entry cannot keep the rest of
+    the profiles from registering.
+    """
+    owners = {"<f12>": "the F12 emergency stop"}
+    if toggle_combo:
+        owners.setdefault(toggle_combo, "the quick-toggle hotkey")
+    bindings = {}
+    notices = []
+    for name in sorted(profiles_data):
+        stored = profiles.stored_hotkey(profiles_data[name])
+        if stored is None:
+            continue
+        try:
+            mod, key = parse_profile_hotkey(stored)
+        except InvalidHotkey as exc:
+            notices.append("Profile '%s' has no usable hotkey: %s." % (name, exc))
+            continue
+        combo = build_hotkey(mod, key)
+        if combo in owners:
+            notices.append(
+                "Profile '%s' wants %s, which is already taken by %s."
+                % (name, hotkey_label(mod, key), owners[combo])
+            )
+            continue
+        bindings[combo] = name
+        owners[combo] = "profile '%s'" % name
+    return bindings, notices
+
+
 class AutoClickerApp:
     def __init__(self, root):
         self.root = root
@@ -308,6 +405,9 @@ class AutoClickerApp:
         self.queue = queue.Queue()
         self.engine = None
         self.hotkey_listener = None
+        self.profile_hotkeys = {}
+        self.profile_hotkey_notices = []
+        self.hotkey_attempted = False
         self.pending_actions = []
         self.recorder = None
         self.last_macro = []
@@ -940,7 +1040,7 @@ class AutoClickerApp:
         ttk.Label(footer, textvariable=self.status_var, style="Muted.TLabel").grid(
             row=0, column=1, sticky="w"
         )
-        ttk.Label(footer, text="v2.0.7  •  local by design", style="Quiet.TLabel").grid(
+        ttk.Label(footer, text="v2.0.8  •  local by design", style="Quiet.TLabel").grid(
             row=0, column=2, sticky="e"
         )
 
@@ -1667,6 +1767,12 @@ class AutoClickerApp:
                     self.macro_status_var.set("Macro finished - actions: %d" % value)
                 elif msg == "limit":
                     self.limit_notice = describe_duration(value)
+                elif msg == "profile_hotkey":
+                    self._start_profile(value)
+                elif msg == "toggle":
+                    self._toggle()
+                elif msg == "emergency_stop":
+                    self._emergency_stop()
                 elif msg == "done":
                     if self.limit_notice:
                         self.status_var.set(
@@ -1686,7 +1792,10 @@ class AutoClickerApp:
                     messagebox.showerror(APP_NAME, "Could not download update:\n%s" % value)
         except queue.Empty:
             pass
-        self.root.after(80, self._poll_queue)
+        finally:
+            # Rescheduled even when a message raises, so one bad message cannot
+            # stop status updates and hotkeys for the rest of the session.
+            self.root.after(80, self._poll_queue)
 
     def _check_for_updates(self):
         def worker():
@@ -1766,20 +1875,163 @@ class AutoClickerApp:
         win.bind("<Escape>", lambda _event: win.destroy())
 
     # ----------------------------------------------------------------- hotkey
+    def _toggle_hotkey(self):
+        """The pynput combination the quick-toggle hotkey is bound to."""
+        return build_hotkey(self.config["hotkey_mod"], self.config["hotkey_key"])
+
+    def _queued(self, message):
+        """The listener callback that posts one message for the UI thread.
+
+        pynput dispatches its callbacks on its own thread, so every callback this
+        app registers is a queue put and nothing else; the work happens in
+        _poll_queue, on the thread that owns the widgets.
+        """
+        return lambda: self.queue.put((message, None))
+
+    def _profile_hotkey(self, name):
+        """The listener callback that starts one profile's sequence."""
+        return lambda: self.queue.put(("profile_hotkey", name))
+
+    def _emergency_stop_hotkey(self):
+        """Stop on pynput's thread, then let the UI thread report it.
+
+        Engine and macro stops are a bare event set, which is safe here, so a
+        modal that holds the queue pump cannot hold the stop while the run keeps
+        sending input.
+        """
+        self._stop()
+        self.queue.put(("emergency_stop", None))
+
     def _start_hotkey_listener(self):
+        """Register the quick-toggle hotkey, F12, and every saved profile hotkey."""
+        self.hotkey_attempted = True
         try:
             from pynput import keyboard
-
-            combo = build_hotkey(self.config["hotkey_mod"], self.config["hotkey_key"])
-            self.hotkey_listener = keyboard.GlobalHotKeys(
-                {combo: self._toggle, "<f12>": self._emergency_stop}
+        except Exception as exc:
+            self._hotkey_bindings_lost()
+            messagebox.showwarning(
+                APP_NAME, "Global hotkey could not be registered:\n%s" % exc, parent=self.root
             )
+            return
+        bindings, notices = profile_hotkey_plan(
+            self._toggle_hotkey(), load_profiles()
+        )
+        combos = {
+            self._toggle_hotkey(): self._queued("toggle"),
+            "<f12>": self._emergency_stop_hotkey,
+        }
+        for combo, name in bindings.items():
+            combos[combo] = self._profile_hotkey(name)
+        try:
+            self.hotkey_listener = keyboard.GlobalHotKeys(combos)
             self.hotkey_listener.start()
         except Exception as exc:
-            self.hotkey_listener = None
+            self._hotkey_bindings_lost()
+            self.profile_hotkey_notices = notices
             messagebox.showwarning(
-                APP_NAME, "Global hotkey could not be registered:\n%s" % exc
+                APP_NAME, "Global hotkey could not be registered:\n%s" % exc, parent=self.root
             )
+            return
+        self.profile_hotkeys = bindings
+        self.profile_hotkey_notices = notices
+        if notices:
+            self.root.after(400, self._announce_profile_hotkeys)
+
+    def _hotkey_bindings_lost(self):
+        self.hotkey_listener = None
+        self.profile_hotkeys = {}
+
+    def _report_profile_hotkeys(self, parent=None, quiet=False):
+        """Name the profile hotkeys that were skipped, once per registration.
+
+        The box is parented to whoever asked, and quiet leaves only the status
+        line, so it never opens behind a dialog that already holds the grab.
+        """
+        notices = self.profile_hotkey_notices
+        if not notices:
+            return
+        self.status_var.set(
+            "%d profile hotkey%s skipped"
+            % (len(notices), "" if len(notices) == 1 else "s")
+        )
+        if quiet:
+            return
+        messagebox.showwarning(
+            APP_NAME, "\n".join(notices), parent=parent or self.root
+        )
+
+    def _announce_profile_hotkeys(self):
+        """Say what startup could not bind, unless a dialog already has the user."""
+        self._report_profile_hotkeys(quiet=self.root.grab_current() is not None)
+
+    def _sync_profile_hotkeys(self):
+        """Re-register the profile hotkeys after the saved profiles change.
+
+        The listener is rebuilt only when the set of combinations or their owners
+        changed, so editing one profile's steps does not drop and re-add the same
+        bindings, and a registration that failed is tried again on the next
+        change rather than staying dead for the session.
+        """
+        bindings, notices = profile_hotkey_plan(
+            self._toggle_hotkey(), load_profiles()
+        )
+        self.profile_hotkey_notices = notices
+        if bindings != self.profile_hotkeys or (
+            self.hotkey_attempted and self.hotkey_listener is None
+        ):
+            self._stop_hotkey_listener()
+            self._start_hotkey_listener()
+        return self.profile_hotkey_notices
+
+    def profile_hotkey_conflict(self, name, hotkey):
+        """A readable reason name cannot take hotkey, or None when it can.
+
+        The quick-toggle combination and F12 are always taken, and so is every
+        combination another profile already stores, so the dialog names the owner
+        before a clash reaches the file.
+        """
+        if hotkey is None:
+            return None
+        if hotkey[0] in (None, "", "None") and _typed_key(hotkey[1]):
+            return "%s needs a modifier of its own. Pick Ctrl, Alt, or Shift with it." % (
+                hotkey[1]
+            )
+        combo = build_hotkey(hotkey[0], hotkey[1])
+        label = hotkey_label(hotkey[0], hotkey[1])
+        if combo == "<f12>":
+            return "F12 is reserved as the emergency stop."
+        if combo == self._toggle_hotkey():
+            return "%s is the quick-toggle hotkey. Pick another combination." % label
+        stored = load_profiles()
+        for other in sorted(stored):
+            if other == name:
+                continue
+            raw = profiles.stored_hotkey(stored[other])
+            if raw is None:
+                continue
+            try:
+                pair = parse_hotkey(raw)
+            except InvalidHotkey:
+                continue
+            if build_hotkey(pair[0], pair[1]) == combo:
+                return "%s is already used by profile '%s'." % (label, other)
+        return None
+
+    def _start_profile(self, name):
+        """Run a saved profile's sequence the way Run sequence does."""
+        if self.engine and self.engine.running:
+            self.status_var.set(
+                "Already running - stop it before starting '%s'" % name
+            )
+            return
+        stored = (load_profiles().get(name) or {}).get("actions")
+        actions = list(stored) if isinstance(stored, list) else []
+        if not actions:
+            self.status_var.set("'%s' has no steps to run" % name)
+            return
+        self._apply_action(actions[0])
+        self.pending_actions = profiles.sequence_actions(actions)
+        self._start()
 
     def _stop_hotkey_listener(self):
         if self.hotkey_listener is not None:
@@ -1788,6 +2040,7 @@ class AutoClickerApp:
             except Exception:
                 pass
             self.hotkey_listener = None
+        self.profile_hotkeys = {}
 
     def _emergency_stop(self):
         was_running = bool(self.engine and self.engine.running)
@@ -1867,6 +2120,9 @@ class AutoClickerApp:
             self._start_hotkey_listener()
             self._update_hotkey_label()
             win.destroy()
+            # A profile that wanted the combination this toggle just took is
+            # skipped by the new registration, and this is where that is said.
+            self._report_profile_hotkeys(parent=self.root)
 
         actions = ttk.Frame(body, style="App.TFrame")
         actions.grid(row=3, column=0, columnspan=2, sticky="e", pady=(20, 0))
@@ -1966,7 +2222,9 @@ class AutoClickerApp:
             (
                 "Macros and profiles",
                 "Macro studio records keyboard and mouse activity into shareable .akp files. "
-                "Profiles save one or more configured actions as reusable sequences.",
+                "Profiles save one or more configured actions as reusable sequences."
+                " A profile can also store a hotkey of its own, which starts that"
+                " sequence from any app while this window stays in the background.",
             ),
             (
                 "Platform permissions",
@@ -2328,6 +2586,8 @@ class ProfileDialog:
         self.queued = []
         self.saved_steps = []
         self.steps = []
+        self.saved_hotkey = None
+        self._loading_hotkey = False
         self._syncing = False
         self._build()
 
@@ -2342,7 +2602,7 @@ class ProfileDialog:
         win.resizable(False, False)
         win.transient(app.root)
         win.grab_set()
-        app._center_dialog(win, 800, 720)
+        app._center_dialog(win, 800, 760)
 
         body = ttk.Frame(win, style="App.TFrame", padding=20)
         body.pack(fill="both", expand=True)
@@ -2388,7 +2648,7 @@ class ProfileDialog:
         editor = ttk.Frame(body, style="Card.TFrame", padding=14)
         editor.grid(row=2, column=1, sticky="nsew", padx=(9, 0))
         editor.grid_columnconfigure(0, weight=1)
-        editor.grid_rowconfigure(3, weight=1)
+        editor.grid_rowconfigure(4, weight=1)
         header = ttk.Frame(editor, style="Card.TFrame")
         header.grid(row=0, column=0, sticky="ew")
         header.grid_columnconfigure(1, weight=1)
@@ -2421,9 +2681,33 @@ class ProfileDialog:
         ttk.Entry(name_row, textvariable=self.name_var).grid(
             row=0, column=1, sticky="ew", padx=(8, 0)
         )
+        hotkey_row = ttk.Frame(editor, style="Card.TFrame")
+        hotkey_row.grid(row=2, column=0, sticky="ew", pady=(0, 4))
+        hotkey_row.grid_columnconfigure(1, weight=1)
+        ttk.Label(hotkey_row, text="Hotkey", style="CardLabel.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        self.hotkey_mod_var = tk.StringVar(value="None")
+        self.hotkey_key_var = tk.StringVar(value="None")
+        ttk.Combobox(
+            hotkey_row,
+            textvariable=self.hotkey_mod_var,
+            values=HOTKEY_MODS,
+            state="readonly",
+            width=12,
+        ).grid(row=0, column=1, sticky="e", padx=(8, 6))
+        ttk.Combobox(
+            hotkey_row,
+            textvariable=self.hotkey_key_var,
+            values=["None"] + HOTKEY_KEYS,
+            state="readonly",
+            width=12,
+        ).grid(row=0, column=2, sticky="e")
+        self.hotkey_mod_var.trace_add("write", self._on_hotkey_change)
+        self.hotkey_key_var.trace_add("write", self._on_hotkey_change)
         self.state_var = tk.StringVar()
         ttk.Label(editor, textvariable=self.state_var, style="CardMuted.TLabel").grid(
-            row=2, column=0, sticky="w", pady=(6, 2)
+            row=3, column=0, sticky="w", pady=(6, 2)
         )
         self.step_list = tk.Listbox(
             editor,
@@ -2441,7 +2725,7 @@ class ProfileDialog:
             selectforeground=colors["accent_text"],
             font=(app.body_font, 10),
         )
-        self.step_list.grid(row=3, column=0, sticky="nsew")
+        self.step_list.grid(row=4, column=0, sticky="nsew")
         self.step_list.bind("<<ListboxSelect>>", self._on_step_select)
 
         self.preview_var = tk.StringVar()
@@ -2451,10 +2735,10 @@ class ProfileDialog:
             style="Summary.TLabel",
             wraplength=360,
             justify="left",
-        ).grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        ).grid(row=5, column=0, sticky="ew", pady=(8, 0))
 
         reorder = ttk.Frame(editor, style="Panel.TFrame")
-        reorder.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        reorder.grid(row=6, column=0, sticky="ew", pady=(8, 0))
         for column in range(3):
             reorder.grid_columnconfigure(column, weight=1)
         ttk.Button(
@@ -2480,7 +2764,7 @@ class ProfileDialog:
         ).grid(row=1, column=2, sticky="ew", pady=(8, 0))
 
         primary_actions = ttk.Frame(editor, style="Panel.TFrame")
-        primary_actions.grid(row=6, column=0, sticky="ew", pady=(8, 0))
+        primary_actions.grid(row=7, column=0, sticky="ew", pady=(8, 0))
         ttk.Button(
             primary_actions,
             text="Save current",
@@ -2526,7 +2810,44 @@ class ProfileDialog:
 
     # -------------------------------------------------------------- state
     def unsaved_changes(self):
-        return self.steps != self.saved_steps
+        return (
+            self.steps != self.saved_steps
+            or self.staged_hotkey() != self.saved_hotkey
+        )
+
+    def staged_hotkey(self):
+        """The (modifier, key) pair the hotkey fields name, or None for none."""
+        key = self.hotkey_key_var.get()
+        if key in ("", "None"):
+            return None
+        return (self.hotkey_mod_var.get() or "None", key)
+
+    def _show_hotkey(self, pair):
+        """Point the hotkey fields at pair without counting it as an edit."""
+        mod, key = pair if pair else ("None", "None")
+        self._loading_hotkey = True
+        self.hotkey_mod_var.set(mod)
+        self.hotkey_key_var.set(key)
+        self._loading_hotkey = False
+
+    def _on_hotkey_change(self, *_args):
+        if self._loading_hotkey or not hasattr(self, "state_var"):
+            return
+        self._render_state()
+
+    def _stored_hotkey(self, name):
+        """The hotkey name stores as a parsed pair, or None when it has none.
+
+        A stored value this build cannot parse reads as no hotkey, so picking a
+        new one and saving replaces it instead of waiting on the value.
+        """
+        stored = profiles.stored_hotkey(self.profiles.get(name or "") or {})
+        if stored is None:
+            return None
+        try:
+            return parse_hotkey(stored)
+        except InvalidHotkey:
+            return None
 
     def selected_name(self):
         chosen = self.listing.curselection()
@@ -2558,6 +2879,8 @@ class ProfileDialog:
             self.profiles.get(self.selected or "", {}).get("actions", [])
         )
         self.steps = copy.deepcopy(self.saved_steps)
+        self.saved_hotkey = self._stored_hotkey(self.selected)
+        self._show_hotkey(self.saved_hotkey)
         self._render()
 
     def select_step(self, index):
@@ -2595,7 +2918,7 @@ class ProfileDialog:
 
     def _confirm_replacing(self, name):
         """True when nothing staged or stored is lost by Save current, or the user says so."""
-        if self.unsaved_changes():
+        if self.steps != self.saved_steps:
             question = "Save current drops the staged steps of '%s' for this action?" % self.selected
             return messagebox.askyesno(APP_NAME, question, parent=self.win)
         stored = len(self.profiles.get(name, {}).get("actions", []))
@@ -2681,9 +3004,20 @@ class ProfileDialog:
         if self.selected is None:
             self._say("Select a saved profile to save its steps.")
             return
+        hotkey = self.staged_hotkey()
+        conflict = self.app.profile_hotkey_conflict(self.selected, hotkey)
+        if conflict:
+            self._say(conflict, error=True)
+            return
         self.profiles = profiles.with_steps(self.profiles, self.selected, self.steps)
+        self.profiles = profiles.with_hotkey(
+            self.profiles,
+            self.selected,
+            None if hotkey is None else hotkey_label(*hotkey),
+        )
         save_profiles(self.profiles)
         self.saved_steps = copy.deepcopy(self.steps)
+        self.saved_hotkey = hotkey
         if (
             self.loaded == self.selected
             and self.queued
@@ -2694,6 +3028,7 @@ class ProfileDialog:
         else:
             self.loaded = None
         self._render()
+        self.app._sync_profile_hotkeys()
         self.app.status_var.set("Steps saved: %s" % self.selected)
 
     def save_current(self):
@@ -2706,10 +3041,21 @@ class ProfileDialog:
             return
         if not self._confirm_replacing(name):
             return
+        hotkey = self.staged_hotkey()
+        conflict = self.app.profile_hotkey_conflict(name, hotkey)
+        if conflict:
+            self._say(conflict, error=True)
+            return
         self.profiles = profiles.with_steps(self.profiles, name, [action])
+        self.profiles = profiles.with_hotkey(
+            self.profiles,
+            name,
+            None if hotkey is None else hotkey_label(*hotkey),
+        )
         save_profiles(self.profiles)
         self.names.set(tuple(sorted(self.profiles)))
         self.select_profile(name)
+        self.app._sync_profile_hotkeys()
         self.app.status_var.set("Profile saved: %s" % name)
 
     def add_action(self):
@@ -2731,6 +3077,7 @@ class ProfileDialog:
         self.names.set(tuple(sorted(self.profiles)))
         self.select_profile(name)
         self.select_step(len(steps) - 1)
+        self.app._sync_profile_hotkeys()
         self.app.status_var.set(
             "Action added to %s%s"
             % (name, " - staged step changes were saved too" if staged else "")
@@ -2749,6 +3096,7 @@ class ProfileDialog:
         save_profiles(self.profiles)
         self.names.set(tuple(sorted(self.profiles)))
         self.select_profile(None)
+        self.app._sync_profile_hotkeys()
         self.app.status_var.set("Profile deleted")
 
     # ------------------------------------------------------------ actions
@@ -2795,9 +3143,24 @@ class ProfileDialog:
         else:
             count = len(self.steps)
             self.state_var.set(
-                "%s on disk: %d step%s."
-                % (self.selected, count, "" if count == 1 else "s")
+                "%s on disk: %d step%s%s."
+                % (
+                    self.selected,
+                    count,
+                    "" if count == 1 else "s",
+                    self._stored_hotkey_note(self.selected),
+                )
             )
+
+    def _stored_hotkey_note(self, name):
+        """How the profile's stored hotkey reads, or "" when it has none."""
+        stored = profiles.stored_hotkey(self.profiles.get(name) or {})
+        if stored is None:
+            return ""
+        try:
+            return " · starts with %s" % hotkey_label(*parse_hotkey(stored))
+        except InvalidHotkey as exc:
+            return " · stored hotkey unusable: %s" % exc
 
     def _render_preview(self):
         index = self.selected_index()
