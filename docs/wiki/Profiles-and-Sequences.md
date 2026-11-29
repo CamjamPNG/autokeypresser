@@ -16,6 +16,7 @@ the background, exactly as **Run sequence** would; **Stop** and **F12** end it.
 
 The quick-toggle hotkey, F12, and every other profile count as taken, so the
 dialog names the profile that already owns a combination instead of saving a
-clash, and a profile with no key in the row has no hotkey at all. The hotkey
+clash, and a profile with no key in the row has no hotkey at all. A profile
+hotkey needs a modifier, so a bare letter or function key is refused. The hotkey
 lives inside the profile's own entry in the profile file, so a file written by
 an older build simply has none.
