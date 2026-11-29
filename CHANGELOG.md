@@ -55,14 +55,16 @@ published GitHub release notes and the repository history.
   behind. The quick-toggle hotkey, F12, and every other profile count as taken: a
   clash is skipped at registration with a line naming the profile that owns the
   combination, and a hand-edited value this build cannot parse is named the same way
-  instead of stopping the app. A profile hotkey needs a modifier of its own, so a bare
-  letter or function key is refused rather than firing while you type. Pressing a
-  profile hotkey while a run is already going says so instead of queueing the sequence
-  behind it, and Save current says when it leaves a staged hotkey for Save steps. The
-  quick-toggle and F12 callbacks now post through the same queue as the profile ones,
-  so no listener callback touches the interface from pynput's thread. F12 still stops
-  a hotkey-started run, and a profile started this way behaves exactly like one
-  started by Run sequence.
+  instead of stopping the app. A typed key needs a modifier in front of it, so a bare
+  letter or digit is refused rather than firing while you type, while a bare function
+  key such as F9 is a normal global binding. Pressing a profile hotkey while a run is
+  already going says so instead of queueing the sequence behind it. The quick-toggle
+  callback posts through the same queue as the profile ones, and F12 halts the run on
+  the keyboard thread before the window catches up, so a dialog cannot hold the stop
+  while input keeps going; no listener callback touches the interface from pynput's
+  thread. F12 still stops a hotkey-started run, and a profile started this way behaves
+  exactly like one started by Run sequence. Save current writes the hotkey row the
+  same way Save steps does.
 - Startup notice when input automation cannot work on this PC. A Wayland session is
   now reported at launch with what actually fails (keys and clicks from this app do
   not reach native Wayland windows, and the global hotkey and F12 only see X11

@@ -1575,14 +1575,16 @@ class HotkeyParsingTests(unittest.TestCase):
         self.assertEqual(parse_hotkey(" F9 "), ("None", "F9"))
         self.assertEqual(parse_hotkey("page up"), ("None", "Page Up"))
 
-    def test_a_profile_binding_needs_a_modifier(self):
+    def test_a_profile_binding_needs_a_modifier_for_a_typed_key(self):
         self.assertEqual(parse_profile_hotkey("Ctrl+F9"), ("Ctrl", "F9"))
-        with self.assertRaises(InvalidHotkey) as raised:
-            parse_profile_hotkey("A")
-        self.assertEqual(
-            str(raised.exception),
-            "A needs a modifier, or it would fire while you type",
-        )
+        self.assertEqual(parse_profile_hotkey("F9"), ("None", "F9"))
+        for raw in ("A", "5", "Space", "Esc"):
+            with self.assertRaises(InvalidHotkey) as raised:
+                parse_profile_hotkey(raw)
+            self.assertEqual(
+                str(raised.exception),
+                "%s needs a modifier, or it would fire while you type" % raw,
+            )
 
     def test_an_unknown_key_is_named(self):
         with self.assertRaises(InvalidHotkey) as raised:
@@ -1636,14 +1638,32 @@ class ProfileHotkeyPlanTests(unittest.TestCase):
             ],
         )
 
-    def test_a_binding_without_a_modifier_is_left_out_by_name(self):
+    def test_a_bare_function_key_binds(self):
         self.assertEqual(
             profile_hotkey_plan("<f6>", {"Night": {"hotkey": "F9"}}),
+            ({"<f9>": "Night"}, []),
+        )
+
+    def test_a_bare_typed_key_is_left_out_by_name(self):
+        self.assertEqual(
+            profile_hotkey_plan("<f6>", {"Night": {"hotkey": "A"}}),
             (
                 {},
                 [
-                    "Profile 'Night' has no usable hotkey: F9 needs a modifier, "
+                    "Profile 'Night' has no usable hotkey: A needs a modifier, "
                     "or it would fire while you type."
+                ],
+            ),
+        )
+
+    def test_a_stored_f12_is_left_to_the_emergency_stop(self):
+        self.assertEqual(
+            profile_hotkey_plan("<f6>", {"Night": {"hotkey": "F12"}}),
+            (
+                {},
+                [
+                    "Profile 'Night' wants F12, which is already taken by "
+                    "the F12 emergency stop."
                 ],
             ),
         )
@@ -1787,25 +1807,29 @@ class ProfileHotkeyRegistrationTests(HotkeyAppTestCase):
         )
         self.assertTrue(listener.started)
 
-    def test_the_toggle_and_f12_callbacks_only_post_to_the_queue(self):
+    def test_every_callback_posts_and_only_f12_touches_the_engine(self):
         listener = self.start_with(
             {"Night": {"actions": [self.step("a")], "hotkey": "Ctrl+F9"}}
         )
 
         with mock.patch.object(self.app, "_toggle") as toggle, \
-             mock.patch.object(self.app, "_emergency_stop") as stop, \
-             mock.patch.object(self.app, "_start_profile") as start:
+             mock.patch.object(self.app, "_emergency_stop") as ui_stop, \
+             mock.patch.object(self.app, "_start_profile") as start, \
+             mock.patch.object(self.app, "_stop") as stop:
             self.press("<f6>", listener)
-            self.press("<f12>", listener)
             self.press("<ctrl>+<f9>", listener)
+            self.assertEqual(
+                self.queued(),
+                [("toggle", None), ("profile_hotkey", "Night")],
+            )
+
+            self.press("<f12>", listener)
 
         toggle.assert_not_called()
-        stop.assert_not_called()
+        ui_stop.assert_not_called()
         start.assert_not_called()
-        self.assertEqual(
-            self.queued(),
-            [("toggle", None), ("emergency_stop", None), ("profile_hotkey", "Night")],
-        )
+        stop.assert_called_once()
+        self.assertEqual(self.queued(), [("emergency_stop", None)])
 
     def test_a_hotkey_already_on_the_toggle_is_skipped_and_names_it(self):
         self.app.config["hotkey_mod"] = "Ctrl"
@@ -1832,11 +1856,13 @@ class ProfileHotkeyRegistrationTests(HotkeyAppTestCase):
         self.assertEqual(
             self.app.profile_hotkey_notices,
             [
-                "Profile 'Night' has no usable hotkey: F12 needs a modifier, "
-                "or it would fire while you type."
+                "Profile 'Night' wants F12, which is already taken by "
+                "the F12 emergency stop."
             ],
         )
-        self.press("<f12>", listener)
+        with mock.patch.object(self.app, "_stop") as stop:
+            self.press("<f12>", listener)
+        stop.assert_called_once()
         self.assertEqual(self.queued(), [("emergency_stop", None)])
 
     def test_a_duplicate_between_profiles_names_the_owner(self):
@@ -1917,6 +1943,21 @@ class ProfileHotkeyRegistrationTests(HotkeyAppTestCase):
 
         self.assertIn("<ctrl>+<f9>", self.app.hotkey_listener.mapping)
 
+    def test_a_failed_registration_is_retried_without_a_profile_hotkey(self):
+        failing = mock.MagicMock()
+        failing.keyboard.GlobalHotKeys.side_effect = RuntimeError("no key grab")
+
+        with mock.patch.dict(sys.modules, {"pynput": failing}), \
+             mock.patch.object(app_module, "messagebox"):
+            self.app._stop_hotkey_listener()
+            self.app._start_hotkey_listener()
+        self.assertIsNone(self.app.hotkey_listener)
+
+        self.app._sync_profile_hotkeys()
+
+        self.assertIsNotNone(self.app.hotkey_listener)
+        self.assertEqual(sorted(self.app.hotkey_listener.mapping), ["<f12>", "<f6>"])
+
 
 class ProfileHotkeyNoticeTests(HotkeyAppTestCase):
     """The skipped-binding box is parented, and never opened behind a dialog."""
@@ -1965,6 +2006,24 @@ class ProfileHotkeyRunTests(HotkeyAppTestCase):
         self.assertEqual(self.app.run_state_var.get(), "RUNNING")
         self.assertEqual(self.app.key_var.get(), "A")
 
+    def test_f12_stops_the_run_before_the_pump_runs(self):
+        saved = {"Night": {"actions": [self.step("a"), self.step("b")], "hotkey": "Ctrl+F9"}}
+        listener = self.start_with(saved)
+
+        with mock.patch.object(app_module, "load_profiles", return_value=saved), \
+             mock.patch.object(app_module, "PressEngine") as engine_class:
+            self.press("<ctrl>+<f9>", listener)
+            self.app._poll_queue()
+            # A modal opened from a queue handler holds the pump here; the stop
+            # must not wait for it.
+            self.press("<f12>", listener)
+            engine_class.return_value.stop.assert_called_once()
+            self.assertEqual(self.app.status_var.get(), "Running · 0 actions")
+
+            self.app._poll_queue()
+
+        self.assertEqual(self.app.status_var.get(), "Emergency stop")
+
     def test_f12_stops_a_profile_started_by_its_hotkey(self):
         saved = {"Night": {"actions": [self.step("a"), self.step("b")], "hotkey": "Ctrl+F9"}}
         listener = self.start_with(saved)
@@ -1977,7 +2036,7 @@ class ProfileHotkeyRunTests(HotkeyAppTestCase):
             self.app._poll_queue()
 
         engine_class.return_value.start.assert_called_once()
-        engine_class.return_value.stop.assert_called_once()
+        self.assertTrue(engine_class.return_value.stop.called)
         self.assertEqual(self.app.status_var.get(), "Emergency stop")
         self.assertEqual(self.app.run_state_var.get(), "ATTENTION")
         self.assertIn("Start automation", self.app.start_button.cget("text"))
@@ -2121,7 +2180,7 @@ class ProfileHotkeyDialogTests(HotkeyAppTestCase):
 
         self.assertEqual(
             box.showerror.call_args.args[1],
-            "F12 needs a modifier of its own. Pick Ctrl, Alt, or Shift with it.",
+            "F12 is reserved as the emergency stop.",
         )
         self.assertIsNone(self.stored_hotkey("Sequence"))
 
@@ -2149,7 +2208,7 @@ class ProfileHotkeyDialogTests(HotkeyAppTestCase):
 
         self.assertEqual(
             box.showerror.call_args.args[1],
-            "F6 needs a modifier of its own. Pick Ctrl, Alt, or Shift with it.",
+            "F6 is the quick-toggle hotkey. Pick another combination.",
         )
 
     def test_clearing_the_key_removes_the_stored_hotkey(self):
@@ -2184,7 +2243,7 @@ class ProfileHotkeyDialogTests(HotkeyAppTestCase):
 
         self.assertEqual(self.stored_hotkey("Taken"), "Ctrl+Alt+9")
 
-    def test_save_profile_says_when_it_leaves_a_hotkey_unsaved(self):
+    def test_save_profile_writes_the_staged_hotkey(self):
         self.dialog.select_profile("Taken")
         self.dialog.hotkey_key_var.set("8")
         self.assertTrue(self.dialog.unsaved_changes())
@@ -2193,16 +2252,34 @@ class ProfileHotkeyDialogTests(HotkeyAppTestCase):
             self.dialog.save_current()
 
         box.askyesno.assert_not_called()
-        self.assertEqual(self.stored_hotkey("Taken"), "Ctrl+Alt+9")
-        self.assertEqual(self.dialog.staged_hotkey(), ("Ctrl+Alt", "9"))
-        self.assertIn("hotkey not saved", self.app.status_var.get())
+        self.assertEqual(self.stored_hotkey("Taken"), "Ctrl+Alt+8")
+        self.assertEqual(self.dialog.staged_hotkey(), ("Ctrl+Alt", "8"))
+        self.assertFalse(self.dialog.unsaved_changes())
+        self.assertIn("<ctrl>+<alt>+8", self.app.hotkey_listener.mapping)
 
-    def test_save_profile_stays_quiet_when_the_hotkey_is_unchanged(self):
+    def test_save_profile_refuses_a_clashing_hotkey(self):
+        self.dialog.select_profile("Sequence")
+        self.dialog.hotkey_mod_var.set("Ctrl+Alt")
+        self.dialog.hotkey_key_var.set("9")
+
+        with mock.patch.object(app_module, "messagebox") as box:
+            self.dialog.save_current()
+
+        self.assertEqual(
+            box.showerror.call_args.args[1],
+            "Ctrl+Alt+9 is already used by profile 'Taken'.",
+        )
+        self.assertIsNone(self.stored_hotkey("Sequence"))
+        self.assertTrue(self.dialog.unsaved_changes())
+
+    def test_save_profile_clears_a_hotkey_the_row_dropped(self):
         self.dialog.select_profile("Taken")
 
+        self.dialog.hotkey_key_var.set("None")
         self.dialog.save_current()
 
-        self.assertEqual(self.app.status_var.get(), "Profile saved: Taken")
+        self.assertNotIn("hotkey", profiles_module.load_profiles()["Taken"])
+        self.assertNotIn("<ctrl>+<alt>+9", self.app.hotkey_listener.mapping)
 
 
 class ProfileHotkeyLifecycleTests(HotkeyAppTestCase):

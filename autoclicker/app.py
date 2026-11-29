@@ -327,18 +327,24 @@ def parse_hotkey(text):
 
 
 def parse_profile_hotkey(text):
-    """As parse_hotkey, but a profile binding also needs a modifier of its own.
+    """As parse_hotkey, but a typed key needs a modifier in front of it.
 
-    A bare letter or function key as a profile hotkey would fire while the user
-    types anywhere, so that combination is refused with its own message instead
-    of being registered.
+    A bare letter, digit, or named key as a profile hotkey would fire while the
+    user types anywhere, so it is refused with its own message. A bare function
+    key is the classic global binding and needs no modifier; F12 is still taken,
+    by the emergency stop, which profile_hotkey_plan reports in its own words.
     """
     mod, key = parse_hotkey(text)
-    if mod == "None":
+    if mod == "None" and _typed_key(key):
         raise InvalidHotkey(
             "%s needs a modifier, or it would fire while you type" % key
         )
     return mod, key
+
+
+def _typed_key(key):
+    """True for a key a person types as text, rather than a function key."""
+    return not (key.startswith("F") and key[1:].isdigit())
 
 
 def hotkey_label(mod, key):
@@ -401,6 +407,7 @@ class AutoClickerApp:
         self.hotkey_listener = None
         self.profile_hotkeys = {}
         self.profile_hotkey_notices = []
+        self.hotkey_attempted = False
         self.pending_actions = []
         self.recorder = None
         self.last_macro = []
@@ -1885,8 +1892,19 @@ class AutoClickerApp:
         """The listener callback that starts one profile's sequence."""
         return lambda: self.queue.put(("profile_hotkey", name))
 
+    def _emergency_stop_hotkey(self):
+        """Stop on pynput's thread, then let the UI thread report it.
+
+        Engine and macro stops are a bare event set, which is safe here, so a
+        modal that holds the queue pump cannot hold the stop while the run keeps
+        sending input.
+        """
+        self._stop()
+        self.queue.put(("emergency_stop", None))
+
     def _start_hotkey_listener(self):
         """Register the quick-toggle hotkey, F12, and every saved profile hotkey."""
+        self.hotkey_attempted = True
         try:
             from pynput import keyboard
         except Exception as exc:
@@ -1900,7 +1918,7 @@ class AutoClickerApp:
         )
         combos = {
             self._toggle_hotkey(): self._queued("toggle"),
-            "<f12>": self._queued("emergency_stop"),
+            "<f12>": self._emergency_stop_hotkey,
         }
         for combo, name in bindings.items():
             combos[combo] = self._profile_hotkey(name)
@@ -1958,7 +1976,9 @@ class AutoClickerApp:
             self._toggle_hotkey(), load_profiles()
         )
         self.profile_hotkey_notices = notices
-        if bindings != self.profile_hotkeys:
+        if bindings != self.profile_hotkeys or (
+            self.hotkey_attempted and self.hotkey_listener is None
+        ):
             self._stop_hotkey_listener()
             self._start_hotkey_listener()
         return self.profile_hotkey_notices
@@ -1972,7 +1992,7 @@ class AutoClickerApp:
         """
         if hotkey is None:
             return None
-        if hotkey[0] in (None, "", "None"):
+        if hotkey[0] in (None, "", "None") and _typed_key(hotkey[1]):
             return "%s needs a modifier of its own. Pick Ctrl, Alt, or Shift with it." % (
                 hotkey[1]
             )
@@ -3021,18 +3041,22 @@ class ProfileDialog:
             return
         if not self._confirm_replacing(name):
             return
-        staged_hotkey = self.staged_hotkey() != self._stored_hotkey(name)
+        hotkey = self.staged_hotkey()
+        conflict = self.app.profile_hotkey_conflict(name, hotkey)
+        if conflict:
+            self._say(conflict, error=True)
+            return
         self.profiles = profiles.with_steps(self.profiles, name, [action])
+        self.profiles = profiles.with_hotkey(
+            self.profiles,
+            name,
+            None if hotkey is None else hotkey_label(*hotkey),
+        )
         save_profiles(self.profiles)
         self.names.set(tuple(sorted(self.profiles)))
         self.select_profile(name)
         self.app._sync_profile_hotkeys()
-        # Save current writes the steps only and puts the hotkey row back, so it
-        # says so instead of dropping a staged combination without a word.
-        self.app.status_var.set(
-            "Profile saved: %s%s"
-            % (name, " - hotkey not saved, Save steps writes it" if staged_hotkey else "")
-        )
+        self.app.status_var.set("Profile saved: %s" % name)
 
     def add_action(self):
         name = self.selected_name()
