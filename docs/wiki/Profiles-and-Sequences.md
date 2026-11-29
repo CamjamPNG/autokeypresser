@@ -21,3 +21,8 @@ needs a modifier in front of it, so a bare letter or digit is refused, while a
 bare function key such as F9 can stand alone. The hotkey lives inside the
 profile's own entry in the profile file, so a file written by an older build
 simply has none.
+
+The key is not swallowed: pressing it starts the profile and the key still
+reaches the app with focus, which does whatever that key does there. A bare
+function key is the risky case, so pick a modifier combination when the app you
+work in also uses the key.
