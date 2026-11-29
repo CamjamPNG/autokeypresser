@@ -7,6 +7,7 @@ PROFILE_DIR = Path.home() / ".autokeypresser"
 PROFILE_FILE = PROFILE_DIR / "profiles.json"
 
 DELAY_FIELD = "delay_ms"
+HOTKEY_FIELD = "hotkey"
 
 
 def load_profiles():
@@ -120,5 +121,36 @@ def with_steps(profiles, name, actions):
     updated = dict(profiles)
     profile = dict(updated.get(name) or {})
     profile["actions"] = copy.deepcopy(list(actions))
+    updated[name] = profile
+    return updated
+
+
+def stored_hotkey(profile):
+    """The hotkey a profile stores, or None when it stores none.
+
+    Anything that is not a non-blank string is handed back untouched, so a
+    hand-edited file gets told that value is unusable instead of being read as
+    "this profile has no hotkey".
+    """
+    if not isinstance(profile, dict):
+        return None
+    raw = profile.get(HOTKEY_FIELD)
+    if isinstance(raw, str):
+        return raw.strip() or None
+    return raw
+
+
+def with_hotkey(profiles, name, hotkey):
+    """Return a copy of profiles where name stores hotkey, or none when it is blank.
+
+    Only that one profile's hotkey changes, so its steps and every other profile
+    stay what they were.
+    """
+    updated = dict(profiles)
+    profile = dict(updated.get(name) or {})
+    if isinstance(hotkey, str) and hotkey.strip():
+        profile[HOTKEY_FIELD] = hotkey.strip()
+    else:
+        profile.pop(HOTKEY_FIELD, None)
     updated[name] = profile
     return updated

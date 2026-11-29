@@ -45,6 +45,18 @@ published GitHub release notes and the repository history.
   starts when the actions begin, so a start delay is not counted against the limit. An
   exact-count run ignores it entirely. The value is saved as `"stop_after_min"` and
   defaults to `"0"`, which means no limit.
+- A hotkey of its own for any saved profile, set in the profile dialog's Hotkey
+  row and registered with the same pynput listener as the quick-toggle and F12, so a
+  favourite sequence starts from any app while the window stays in the background.
+  The combination is stored as an optional `"hotkey"` key inside the profile's own
+  entry, which is absent from every existing file and ignored by older builds. The
+  listener is rebuilt only when the set of combinations changes, so adding, editing,
+  renaming, or deleting a profile never doubles a handler or leaves a dead binding
+  behind. The quick-toggle hotkey, F12, and every other profile count as taken: a
+  clash is skipped at registration with a line naming the profile that owns the
+  combination, and a hand-edited value this build cannot parse is named the same way
+  instead of stopping the app. F12 still stops a hotkey-started run, and a profile
+  started this way behaves exactly like one started by Run sequence.
 - Startup notice when input automation cannot work on this PC. A Wayland session is
   now reported at launch with what actually fails (keys and clicks from this app do
   not reach native Wayland windows, and the global hotkey and F12 only see X11

@@ -6,3 +6,16 @@ sequence** to replay them in order.
 
 Profiles are stored in the user configuration directory and are separate from
 `.akp` recorded macro files.
+
+## A hotkey for one profile
+
+Any saved profile can store a hotkey of its own. Select the profile, pick a
+modifier and a key in the **Hotkey** row, then press **Save steps**. That
+combination starts the profile's sequence from any app with the main window in
+the background, exactly as **Run sequence** would; **Stop** and **F12** end it.
+
+The quick-toggle hotkey, F12, and every other profile count as taken, so the
+dialog names the profile that already owns a combination instead of saving a
+clash, and a profile with no key in the row has no hotkey at all. The hotkey
+lives inside the profile's own entry in the profile file, so a file written by
+an older build simply has none.
