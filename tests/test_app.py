@@ -38,6 +38,25 @@ from autoclicker.engine import PressSettings
 
 
 class KeyMappingTests(unittest.TestCase):
+    def test_the_recorder_modifiers_and_high_function_keys_are_named(self):
+        named = [
+            ("Ctrl", "ctrl"),
+            ("Shift", "shift"),
+            ("Alt", "alt"),
+            ("F13", "f13"),
+            ("F20", "f20"),
+        ]
+        for display, key in named:
+            self.assertEqual(keys.display_to_key(display), key)
+            self.assertEqual(keys.key_display(key), display)
+        self.assertEqual(keys.display_to_key("Win/Cmd"), keys.os_modifier("Win/Cmd"))
+
+    def test_the_context_menu_key_is_the_name_pyautogui_accepts(self):
+        import pyautogui
+
+        self.assertEqual(keys.display_to_key("Menu"), "apps")
+        self.assertIn(keys.display_to_key("Menu"), pyautogui.KEYBOARD_KEYS)
+
     def test_letters_and_digits(self):
         self.assertEqual(keys.display_to_key("A"), "a")
         self.assertEqual(keys.display_to_key("5"), "5")
@@ -1693,6 +1712,81 @@ class MacroConvertDialogTests(unittest.TestCase):
         self.assertTrue(saved[0]["hold_mode"])
         self.assertFalse(self.dialog.unsaved_changes())
         self.assertEqual(self.dialog.step_list.get(0), "1. Key A · hold 90 ms")
+
+
+class ConvertedSingleStepLoadTests(unittest.TestCase):
+    """A one-step profile runs the key it stores, not whatever the card defaults to."""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest("Tk display unavailable: %s" % exc)
+        self.addCleanup(self.root.destroy)
+        self.directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        patcher = mock.patch.multiple(
+            profiles_module,
+            PROFILE_DIR=self.directory,
+            PROFILE_FILE=self.directory / "profiles.json",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        profiles_module.save_profiles({})
+        with mock.patch.object(app_module.AutoClickerApp, "_start_hotkey_listener"), \
+             mock.patch.object(app_module.AutoClickerApp, "_check_for_updates"):
+            self.app = app_module.AutoClickerApp(self.root)
+
+    def recordable_keys(self):
+        """Every key name a recording can hold: the named keys and plain characters."""
+        names = set(macro_module._SPECIAL_KEYS.values())
+        names.update("abz09")
+        return sorted(names)
+
+    def loaded_key(self):
+        """The key the engine would receive for the profile just loaded."""
+        settings = self.app._collect_settings()
+        if self.app.pending_actions:
+            return [step["key"] for step in self.app.pending_actions], None
+        return [settings.key], settings.hold_duration_seconds
+
+    def test_every_recorded_key_reaches_the_engine(self):
+        for key in self.recordable_keys():
+            with self.subTest(key=key):
+                steps, _report = macro_module.convert_to_steps(
+                    [
+                        {"type": "key", "action": "press", "key": key, "delay_ms": 0},
+                        {"type": "key", "action": "release", "key": key, "delay_ms": 90},
+                    ]
+                )
+                profiles_module.save_profiles(
+                    profiles_module.with_steps({}, "Converted", steps)
+                )
+                dialog = app_module.ProfileDialog(self.app)
+                self.addCleanup(dialog.win.destroy)
+                dialog.select_profile("Converted")
+
+                dialog.load_profile()
+
+                self.assertEqual(self.loaded_key()[0], [key])
+
+    def test_a_one_step_profile_keeps_its_hold_duration(self):
+        steps, _report = macro_module.convert_to_steps(
+            [
+                {"type": "key", "action": "press", "key": "a", "delay_ms": 0},
+                {"type": "key", "action": "release", "key": "a", "delay_ms": 250},
+            ]
+        )
+        profiles_module.save_profiles(profiles_module.with_steps({}, "Converted", steps))
+        dialog = app_module.ProfileDialog(self.app)
+        self.addCleanup(dialog.win.destroy)
+        dialog.select_profile("Converted")
+
+        dialog.load_profile()
+
+        keyed, hold = self.loaded_key()
+        self.assertEqual(keyed, ["a"])
+        self.assertAlmostEqual(hold, 0.25)
 
 
 class VersionTests(unittest.TestCase):

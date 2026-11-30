@@ -162,7 +162,8 @@ class MacroConversionTests(unittest.TestCase):
         self.assertEqual(len(steps), 1)
         self.assertEqual(steps[0]["mouse_button"], "left")
         self.assertEqual(report.unmatched_releases, 1)
-        self.assertEqual(report.unclosed_presses, 1)
+        self.assertEqual(report.unclosed_clicks, 1)
+        self.assertIn("1 click with no release was kept as a single click", report.summary())
 
     def test_a_press_held_past_the_threshold_becomes_a_hold_click(self):
         events = [click_event("press", 5, 6, 0), click_event("release", 5, 6, 700)]
@@ -172,6 +173,31 @@ class MacroConversionTests(unittest.TestCase):
         self.assertTrue(steps[0]["hold_mode"])
         self.assertAlmostEqual(steps[0]["hold_duration_seconds"], 0.7)
         self.assertEqual((steps[0]["fixed_x"], steps[0]["fixed_y"]), (5, 6))
+
+    def test_a_click_gap_is_measured_from_the_press_not_the_release(self):
+        events = [
+            click_event("press", 10, 20, 0),
+            click_event("release", 10, 20, 330),
+            key_event("press", "a", 200),
+            key_event("release", "a", 50),
+        ]
+
+        steps, _report = macro.convert_to_steps(events)
+
+        self.assertEqual([step["input_type"] for step in steps], ["mouse", "keyboard"])
+        self.assertEqual(steps[0]["delay_ms"], 530)
+
+    def test_a_chord_pressed_in_the_same_millisecond_keeps_press_order(self):
+        events = [
+            key_event("press", "ctrl", 0),
+            key_event("press", "a", 0),
+            key_event("release", "a", 10),
+            key_event("release", "ctrl", 20),
+        ]
+
+        steps, _report = macro.convert_to_steps(events)
+
+        self.assertEqual([step["key"] for step in steps], ["ctrl", "a"])
 
     def test_a_release_elsewhere_stays_a_click_at_the_press_point(self):
         events = [click_event("press", 10, 20, 0), click_event("release", 300, 400, 120)]

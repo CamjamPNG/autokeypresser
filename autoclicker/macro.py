@@ -47,7 +47,8 @@ _SPECIAL_KEYS = {
     "Key.scroll_lock": "scrolllock",
     "Key.print_screen": "printscreen",
     "Key.pause": "pause",
-    "Key.menu": "menu",
+    # pyautogui names the context-menu key "apps" and rejects "menu".
+    "Key.menu": "apps",
 }
 for _number in range(1, 21):
     _SPECIAL_KEYS["Key.f%d" % _number] = "f%d" % _number
@@ -278,6 +279,7 @@ class ConversionReport:
     clicks: int = 0
     scroll_events: int = 0
     unclosed_presses: int = 0
+    unclosed_clicks: int = 0
     unmatched_releases: int = 0
     unsupported_events: int = 0
 
@@ -306,6 +308,15 @@ class ConversionReport:
                     _count(self.unclosed_presses, "press", "presses"),
                     "was" if self.unclosed_presses == 1 else "were",
                     "a zero-length hold" if self.unclosed_presses == 1 else "zero-length holds",
+                )
+            )
+        if self.unclosed_clicks:
+            parts.append(
+                "%s with no release %s kept as %s."
+                % (
+                    _count(self.unclosed_clicks, "click", "clicks"),
+                    "was" if self.unclosed_clicks == 1 else "were",
+                    "a single click" if self.unclosed_clicks == 1 else "single clicks",
                 )
             )
         if self.unmatched_releases:
@@ -375,13 +386,16 @@ def convert_to_steps(events):
     into absolute times here: a hold lasts the gap between its two recorded
     events, never a live measurement, so Windows' 15.625 ms monotonic clock
     cannot round it. A step's own ``delay_ms`` is the pause after it, which is
-    what the engine waits for, so the recorded rhythm survives. The pause before
-    the first event is not carried, because a profile step has no field for it.
+    what the engine waits for, so the recorded rhythm survives; a plain click
+    spends no time inside the action, so the gap before the next step is measured
+    from its press rather than its release. The pause before the first event is
+    not carried, because a profile step has no field for it.
 
     The edges are defined rather than discovered:
 
-    - a press with no release (recording stopped mid-press) stays a zero-length
-      hold instead of a dropped step or a negative duration;
+    - a key press with no release (recording stopped mid-press) stays a
+      zero-length hold instead of a dropped step or a negative duration, and a
+      mouse press with no release stays a single click at its press point;
     - a release with no press is ignored and counted;
     - a press released somewhere else stays a click at the press point, because
       the recorder sees no moves and a drag is not invented;
@@ -391,13 +405,15 @@ def convert_to_steps(events):
       the action that used it.
     """
     emitted = []
-    holds = clicks = scrolls = unclosed = unmatched = unsupported = 0
+    holds = clicks = scrolls = unclosed_keys = unclosed_mouse = 0
+    unmatched = unsupported = 0
     elapsed = 0
+    presses = 0
     held_keys = []
     held_mouse = None
 
-    def emit(step, start_ms, end_ms):
-        emitted.append((start_ms, end_ms, step))
+    def emit(step, start_ms, end_ms, order):
+        emitted.append((start_ms, order, end_ms, step))
 
     for event in events:
         if not isinstance(event, dict):
@@ -411,7 +427,8 @@ def convert_to_steps(events):
             if not isinstance(name, str) or not name:
                 unsupported += 1
             elif action == "press":
-                held_keys.append((name, elapsed))
+                held_keys.append((name, elapsed, presses))
+                presses += 1
             elif action == "release":
                 pressed = _take_press(held_keys, name)
                 if pressed is None:
@@ -426,6 +443,7 @@ def convert_to_steps(events):
                     ),
                     pressed[1],
                     elapsed,
+                    pressed[2],
                 )
                 holds += 1
             else:
@@ -437,21 +455,34 @@ def convert_to_steps(events):
                 if held_mouse is not None:
                     # A second press with no release in between: the older press
                     # closes as a click at its own point and is reported.
-                    emit(_mouse_click(held_mouse, 0), held_mouse[3], held_mouse[3])
+                    emit(
+                        _mouse_click(held_mouse, 0),
+                        held_mouse["at"],
+                        held_mouse["at"],
+                        held_mouse["order"],
+                    )
                     clicks += 1
-                    unclosed += 1
-                held_mouse = (button, point[0], point[1], elapsed)
+                    unclosed_mouse += 1
+                held_mouse = {
+                    "button": button,
+                    "x": point[0],
+                    "y": point[1],
+                    "at": elapsed,
+                    "order": presses,
+                }
+                presses += 1
             elif action == "release":
-                if held_mouse is None or held_mouse[0] != button:
+                if held_mouse is None or held_mouse["button"] != button:
                     unmatched += 1
                     continue
                 pressed = held_mouse
                 held_mouse = None
-                emit(
-                    _mouse_click(pressed, elapsed - pressed[3]),
-                    pressed[3],
-                    elapsed,
-                )
+                step = _mouse_click(pressed, elapsed - pressed["at"])
+                # A plain click costs the engine no time at all, so the gap before
+                # the next step is measured from the press; a hold click spends
+                # its duration inside the action, so its gap starts at the release.
+                settled = elapsed if step["hold_mode"] else pressed["at"]
+                emit(step, pressed["at"], settled, pressed["order"])
                 clicks += 1
             else:
                 unsupported += 1
@@ -460,32 +491,40 @@ def convert_to_steps(events):
         else:
             unsupported += 1
 
-    for name, pressed_at in held_keys:
+    for name, pressed_at, order in held_keys:
         emit(
             _action(input_type="keyboard", key=name, hold_mode=True, hold_duration_seconds=0.0),
             pressed_at,
             pressed_at,
+            order,
         )
         holds += 1
-        unclosed += 1
+        unclosed_keys += 1
     if held_mouse is not None:
-        emit(_mouse_click(held_mouse, 0), held_mouse[3], held_mouse[3])
+        emit(
+            _mouse_click(held_mouse, 0),
+            held_mouse["at"],
+            held_mouse["at"],
+            held_mouse["order"],
+        )
         clicks += 1
-        unclosed += 1
+        unclosed_mouse += 1
 
     # A chord closes in release order - Ctrl held around A releases A first -
-    # but the recording reads in press order, so the steps are ordered the way
-    # the events arrived and the slower key is not pushed behind the faster one.
-    emitted.sort(key=lambda item: item[0])
-    steps = [step for _start, _end, step in emitted]
-    for index, (_start, end, step) in enumerate(emitted[:-1]):
+    # but the recording reads in press order, so the steps are ordered by the
+    # press that opened them and the slower key is not pushed behind the faster
+    # one, even when both presses landed in the same millisecond.
+    emitted.sort(key=lambda item: (item[0], item[1]))
+    steps = [step for _start, _order, _end, step in emitted]
+    for index, (_start, _order, end, step) in enumerate(emitted[:-1]):
         step["delay_ms"] = max(emitted[index + 1][0] - end, 0)
 
     report = ConversionReport(
         holds=holds,
         clicks=clicks,
         scroll_events=scrolls,
-        unclosed_presses=unclosed,
+        unclosed_presses=unclosed_keys,
+        unclosed_clicks=unclosed_mouse,
         unmatched_releases=unmatched,
         unsupported_events=unsupported,
     )
@@ -494,8 +533,12 @@ def convert_to_steps(events):
 
 def _mouse_click(pressed, duration_ms):
     """A fixed-point click at a recorded press, held when it lasted."""
-    button, x, y, _started = pressed
-    step = _action(mouse_button=button, use_fixed_position=True, fixed_x=x, fixed_y=y)
+    step = _action(
+        mouse_button=pressed["button"],
+        use_fixed_position=True,
+        fixed_x=pressed["x"],
+        fixed_y=pressed["y"],
+    )
     if duration_ms > CLICK_HOLD_MS:
         step["hold_mode"] = True
         step["hold_duration_seconds"] = duration_ms / 1000.0

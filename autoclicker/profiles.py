@@ -3,6 +3,8 @@ import json
 import math
 from pathlib import Path
 
+from .keys import key_display
+
 PROFILE_DIR = Path.home() / ".autokeypresser"
 PROFILE_FILE = PROFILE_DIR / "profiles.json"
 
@@ -100,14 +102,32 @@ def with_step_delay(actions, index, milliseconds):
     return steps
 
 
+def action_fits_card(action):
+    """True when the action card can name every part of this action.
+
+    A single-step profile is loaded into the card and run from what the card
+    collects, and the card falls back to its own defaults for anything it cannot
+    name - a keyboard step whose key it has no entry for would send "A" instead.
+    Such a step stays queued, so the engine receives the key the profile stores.
+    """
+    if not isinstance(action, dict) or action.get("input_type") != "keyboard":
+        return True
+    return key_display(action.get("key")) is not None
+
+
 def sequence_actions(actions):
     """The queued steps a run needs, or an empty list for one plain step.
 
     A single step that carries its own delay stays in the queue, because the
-    delay lives on the step and the action card has no field of its own.
+    delay lives on the step and the action card has no field of its own. So does
+    a step the card cannot name, which would otherwise run as the card's default.
     """
     steps = list(actions)
-    if len(steps) > 1 or (steps and step_delay_seconds(steps[0]) is not None):
+    if len(steps) > 1:
+        return copy.deepcopy(steps)
+    if steps and (
+        step_delay_seconds(steps[0]) is not None or not action_fits_card(steps[0])
+    ):
         return copy.deepcopy(steps)
     return []
 
