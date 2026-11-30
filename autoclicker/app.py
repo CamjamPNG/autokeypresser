@@ -3157,11 +3157,19 @@ class ProfileDialog:
             return
         if not self._discard_pending():
             return
-        self.app._apply_action(actions[0])
         self.app.pending_actions = profiles.sequence_actions(actions)
         self.loaded = name
         self.queued = copy.deepcopy(self.app.pending_actions)
-        self.app.status_var.set("Profile loaded: %s" % name)
+        if profiles.action_fits_card(actions[0]):
+            self.app._apply_action(actions[0])
+            self.app.status_var.set("Profile loaded: %s" % name)
+        else:
+            # The card has no field for this step, so it is left as it was rather
+            # than filled with a nearby key: the queued sequence the engine runs
+            # and the step list above are the only account of what will be sent.
+            self.app.status_var.set(
+                "Profile loaded: %s - step 1 runs from the sequence" % name
+            )
         if run:
             self.win.destroy()
             self.app._start()

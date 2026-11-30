@@ -165,6 +165,34 @@ class ProfileStepHelperTests(unittest.TestCase):
     def keys(self, steps):
         return [step["key"] for step in steps]
 
+    def test_a_key_the_card_cannot_name_does_not_fit_it(self):
+        named = settings_to_action(PressSettings(input_type="keyboard", key="ctrl"))
+        unnamed = settings_to_action(PressSettings(input_type="keyboard", key="media_play"))
+
+        self.assertTrue(profiles_module.action_fits_card(named))
+        self.assertFalse(profiles_module.action_fits_card(unnamed))
+        self.assertEqual(profiles_module.sequence_actions([unnamed]), [unnamed])
+
+    def test_a_modifier_the_card_has_no_checkbox_for_does_not_fit_it(self):
+        stranger = "command" if keys.os_modifier("Win/Cmd") == "win" else "win"
+        known = settings_to_action(
+            PressSettings(input_type="keyboard", key="a", modifiers=[keys.os_modifier("Ctrl")])
+        )
+        unknown = settings_to_action(
+            PressSettings(input_type="keyboard", key="a", modifiers=[stranger])
+        )
+
+        self.assertTrue(profiles_module.action_fits_card(known))
+        self.assertFalse(profiles_module.action_fits_card(unknown))
+        self.assertEqual(profiles_module.sequence_actions([unknown]), [unknown])
+
+    def test_a_mouse_step_always_fits_the_card(self):
+        self.assertTrue(
+            profiles_module.action_fits_card(
+                settings_to_action(PressSettings(input_type="mouse", key="nonsense"))
+            )
+        )
+
     def test_move_swaps_neighbours_and_leaves_the_input_alone(self):
         steps = self.steps()
 
@@ -1650,7 +1678,13 @@ class MacroConvertDialogTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         profiles_module.save_profiles(
-            {"Recorded macro": {"actions": [settings_to_action(PressSettings(input_type="keyboard", key="z"))]}}
+            {
+                "Recorded macro": {
+                    "actions": [
+                        settings_to_action(PressSettings(input_type="keyboard", key="z"))
+                    ]
+                }
+            }
         )
         with mock.patch.object(app_module.AutoClickerApp, "_start_hotkey_listener"), \
              mock.patch.object(app_module.AutoClickerApp, "_check_for_updates"):
@@ -1769,6 +1803,35 @@ class ConvertedSingleStepLoadTests(unittest.TestCase):
                 dialog.load_profile()
 
                 self.assertEqual(self.loaded_key()[0], [key])
+
+    def test_a_step_the_card_cannot_name_is_not_written_into_the_card(self):
+        step = settings_to_action(PressSettings(input_type="keyboard", key="media_play"))
+        step["hold_mode"] = True
+        step["hold_duration_seconds"] = 0.09
+        profiles_module.save_profiles(profiles_module.with_steps({}, "Converted", [step]))
+        dialog = app_module.ProfileDialog(self.app)
+        self.addCleanup(dialog.win.destroy)
+        dialog.select_profile("Converted")
+        self.app.key_var.set("B")
+
+        dialog.load_profile()
+
+        keyed, _hold = self.loaded_key()
+        self.assertEqual(keyed, ["media_play"])
+        self.assertEqual(self.app.key_var.get(), "B")
+        self.assertIn("step 1 runs from the sequence", self.app.status_var.get())
+
+    def test_a_step_the_card_can_name_still_fills_the_card(self):
+        step = settings_to_action(PressSettings(input_type="keyboard", key="ctrl"))
+        profiles_module.save_profiles(profiles_module.with_steps({}, "Converted", [step]))
+        dialog = app_module.ProfileDialog(self.app)
+        self.addCleanup(dialog.win.destroy)
+        dialog.select_profile("Converted")
+
+        dialog.load_profile()
+
+        self.assertEqual(self.app.key_var.get(), "Ctrl")
+        self.assertEqual(self.loaded_key()[0], ["ctrl"])
 
     def test_a_one_step_profile_keeps_its_hold_duration(self):
         steps, _report = macro_module.convert_to_steps(

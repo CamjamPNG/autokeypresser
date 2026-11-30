@@ -3,7 +3,7 @@ import json
 import math
 from pathlib import Path
 
-from .keys import key_display
+from .keys import key_display, modifier_fits_card
 
 PROFILE_DIR = Path.home() / ".autokeypresser"
 PROFILE_FILE = PROFILE_DIR / "profiles.json"
@@ -103,16 +103,19 @@ def with_step_delay(actions, index, milliseconds):
 
 
 def action_fits_card(action):
-    """True when the action card can name every part of this action.
+    """True when the action card can name this action's key and every modifier.
 
     A single-step profile is loaded into the card and run from what the card
     collects, and the card falls back to its own defaults for anything it cannot
-    name - a keyboard step whose key it has no entry for would send "A" instead.
-    Such a step stays queued, so the engine receives the key the profile stores.
+    name - a keyboard step whose key it has no entry for would send "A" instead,
+    and a modifier it has no checkbox for would be dropped. Such a step stays
+    queued, so the engine receives what the profile stores.
     """
     if not isinstance(action, dict) or action.get("input_type") != "keyboard":
         return True
-    return key_display(action.get("key")) is not None
+    if key_display(action.get("key")) is None:
+        return False
+    return all(modifier_fits_card(name) for name in action.get("modifiers") or [])
 
 
 def sequence_actions(actions):

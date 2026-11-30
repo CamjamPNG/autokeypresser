@@ -56,6 +56,9 @@ KEY_MAP = _build_map()
 DISPLAY_KEYS = [display for display, _ in KEY_MAP]
 DISPLAY_TO_KEY = dict(KEY_MAP)
 KEY_TO_DISPLAY = {key: display for display, key in KEY_MAP}
+# The modifier names the card's four checkboxes send, which is not every name
+# pyautogui understands: "command" is a macOS name, "win" a Windows one.
+CARD_MODIFIERS = frozenset(os_modifier(name) for name in MODIFIERS)
 
 
 def display_to_key(display_name):
@@ -65,3 +68,8 @@ def display_to_key(display_name):
 def key_display(key):
     """The card's name for a pyautogui key, or None when the card has no field for it."""
     return KEY_TO_DISPLAY.get(key)
+
+
+def modifier_fits_card(name):
+    """True when the card's modifier checkboxes can express this pyautogui name."""
+    return name in CARD_MODIFIERS
