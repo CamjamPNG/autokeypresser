@@ -125,6 +125,21 @@ def with_steps(profiles, name, actions):
     return updated
 
 
+def unique_profile_name(profiles, base):
+    """A name no profile holds yet, so a new one is never written over an old one.
+
+    The first free name is the base itself, then "base (2)", "base (3)", and so
+    on, which reads as a new profile instead of a silent replacement.
+    """
+    name = (base or "").strip() or "Converted macro"
+    if name not in profiles:
+        return name
+    suffix = 2
+    while "%s (%d)" % (name, suffix) in profiles:
+        suffix += 1
+    return "%s (%d)" % (name, suffix)
+
+
 def stored_hotkey(profile):
     """The hotkey a profile stores, or None when it stores none.
 

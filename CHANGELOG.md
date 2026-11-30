@@ -77,6 +77,18 @@ published GitHub release notes and the repository history.
   the macOS trust answer through `ctypes`, both standard library, and shows a
   single dismissible notice that never blocks the window; Windows, X11, and any
   session it cannot read stay silent, so a failed check never raises a false alarm.
+- Convert to profile in Macro studio, which turns a recorded or loaded `.akp` into
+  editable profile steps instead of an opaque recording. Each key press/release pair
+  becomes one hold action carrying the duration measured from the recording's own
+  timestamps, each mouse press/release pair a fixed-point click at the recorded point
+  with its button (held for longer than 500 ms), and the pauses between steps are
+  carried across so the rhythm survives. The steps open in the profile dialog as an
+  unsaved draft under a name no stored profile holds, so they can be reordered,
+  replaced, or given their own delays and nothing is written until Save steps. The
+  conversion reports what a profile step cannot express yet - "12 scroll events could
+  not be converted" - and counts unclosed presses and stray releases instead of
+  dropping them. The conversion itself is a pure function over the recorded events in
+  `autoclicker/macro.py`, and `.akp` and profile files keep their existing shape.
 
 ### Fixed
 
