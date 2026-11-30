@@ -11,6 +11,7 @@ from unittest import mock
 from autoclicker import app as app_module
 from autoclicker import config as config_module
 from autoclicker import keys
+from autoclicker import macro as macro_module
 from autoclicker import preflight
 from autoclicker import profiles as profiles_module
 from autoclicker import updater
@@ -37,6 +38,25 @@ from autoclicker.engine import PressSettings
 
 
 class KeyMappingTests(unittest.TestCase):
+    def test_the_recorder_modifiers_and_high_function_keys_are_named(self):
+        named = [
+            ("Ctrl", "ctrl"),
+            ("Shift", "shift"),
+            ("Alt", "alt"),
+            ("F13", "f13"),
+            ("F20", "f20"),
+        ]
+        for display, key in named:
+            self.assertEqual(keys.display_to_key(display), key)
+            self.assertEqual(keys.key_display(key), display)
+        self.assertEqual(keys.display_to_key("Win/Cmd"), keys.os_modifier("Win/Cmd"))
+
+    def test_the_context_menu_key_is_the_name_pyautogui_accepts(self):
+        import pyautogui
+
+        self.assertEqual(keys.display_to_key("Menu"), "apps")
+        self.assertIn(keys.display_to_key("Menu"), pyautogui.KEYBOARD_KEYS)
+
     def test_letters_and_digits(self):
         self.assertEqual(keys.display_to_key("A"), "a")
         self.assertEqual(keys.display_to_key("5"), "5")
@@ -144,6 +164,34 @@ class ProfileStepHelperTests(unittest.TestCase):
 
     def keys(self, steps):
         return [step["key"] for step in steps]
+
+    def test_a_key_the_card_cannot_name_does_not_fit_it(self):
+        named = settings_to_action(PressSettings(input_type="keyboard", key="ctrl"))
+        unnamed = settings_to_action(PressSettings(input_type="keyboard", key="media_play"))
+
+        self.assertTrue(profiles_module.action_fits_card(named))
+        self.assertFalse(profiles_module.action_fits_card(unnamed))
+        self.assertEqual(profiles_module.sequence_actions([unnamed]), [unnamed])
+
+    def test_a_modifier_the_card_has_no_checkbox_for_does_not_fit_it(self):
+        stranger = "command" if keys.os_modifier("Win/Cmd") == "win" else "win"
+        known = settings_to_action(
+            PressSettings(input_type="keyboard", key="a", modifiers=[keys.os_modifier("Ctrl")])
+        )
+        unknown = settings_to_action(
+            PressSettings(input_type="keyboard", key="a", modifiers=[stranger])
+        )
+
+        self.assertTrue(profiles_module.action_fits_card(known))
+        self.assertFalse(profiles_module.action_fits_card(unknown))
+        self.assertEqual(profiles_module.sequence_actions([unknown]), [unknown])
+
+    def test_a_mouse_step_always_fits_the_card(self):
+        self.assertTrue(
+            profiles_module.action_fits_card(
+                settings_to_action(PressSettings(input_type="mouse", key="nonsense"))
+            )
+        )
 
     def test_move_swaps_neighbours_and_leaves_the_input_alone(self):
         steps = self.steps()
@@ -1501,10 +1549,313 @@ class StopAfterAppTests(unittest.TestCase):
         self.assertEqual(self.app.stop_after_var.get(), "90")
 
 
+class ProfileNameHelperTests(unittest.TestCase):
+    def test_a_free_name_is_kept(self):
+        self.assertEqual(profiles_module.unique_profile_name({}, "Chores"), "Chores")
+
+    def test_a_taken_name_gets_the_next_number(self):
+        stored = {"Chores": {}, "Chores (2)": {}}
+        self.assertEqual(
+            profiles_module.unique_profile_name(stored, "Chores"), "Chores (3)"
+        )
+
+    def test_a_blank_name_falls_back_to_one_that_reads(self):
+        self.assertEqual(profiles_module.unique_profile_name({}, "  "), "Converted macro")
+        self.assertEqual(
+            profiles_module.unique_profile_name({"Converted macro": {}}, ""),
+            "Converted macro (2)",
+        )
+
+
+class MacroConvertAppTests(unittest.TestCase):
+    """Convert to profile turns the take into steps and opens them as a draft."""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest("Tk display unavailable: %s" % exc)
+        self.addCleanup(self.root.destroy)
+        with mock.patch.object(app_module.AutoClickerApp, "_start_hotkey_listener"), \
+             mock.patch.object(app_module.AutoClickerApp, "_check_for_updates"):
+            self.app = app_module.AutoClickerApp(self.root)
+
+    def press_release(self, key="a", held=90):
+        return [
+            {"type": "key", "action": "press", "key": key, "delay_ms": 0},
+            {"type": "key", "action": "release", "key": key, "delay_ms": held},
+        ]
+
+    def scrolls(self, count):
+        return [
+            {"type": "scroll", "x": 0, "y": 0, "dx": 0, "dy": -1, "delay_ms": 5}
+            for _index in range(count)
+        ]
+
+    def test_nothing_recorded_warns_before_any_dialog(self):
+        self.app.last_macro = []
+
+        with mock.patch.object(app_module, "messagebox") as box, \
+             mock.patch.object(app_module, "ProfileDialog") as dialog:
+            self.app._convert_macro()
+
+        self.assertEqual(box.showwarning.call_args.args[1], "Record or load a macro first.")
+        dialog.assert_not_called()
+
+    def test_a_recording_of_only_scrolls_warns_and_counts_them(self):
+        self.app.last_macro = self.scrolls(4)
+
+        with mock.patch.object(app_module, "messagebox") as box, \
+             mock.patch.object(app_module, "ProfileDialog") as dialog:
+            self.app._convert_macro()
+
+        message = box.showwarning.call_args.args[1]
+        self.assertIn("no clicks or key presses", message)
+        self.assertIn("4 scroll events could not be converted", message)
+        dialog.assert_not_called()
+
+    def test_the_steps_are_staged_under_the_macro_name(self):
+        self.app.last_macro = self.press_release()
+        self.app.last_macro_name = "Morning routine"
+
+        with mock.patch.object(app_module, "ProfileDialog") as dialog:
+            self.app._convert_macro()
+
+        staged_name, steps = dialog.call_args.kwargs["staged"]
+        self.assertEqual(staged_name, "Morning routine")
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(steps[0]["key"], "a")
+        self.assertTrue(steps[0]["hold_mode"])
+
+    def test_an_unnamed_take_is_staged_under_a_readable_default(self):
+        self.app.last_macro = self.press_release()
+        self.app.last_macro_name = ""
+
+        with mock.patch.object(app_module, "ProfileDialog") as dialog:
+            self.app._convert_macro()
+
+        self.assertEqual(dialog.call_args.kwargs["staged"][0], "Recorded macro")
+
+    def test_the_report_rides_along_with_the_dialog(self):
+        self.app.last_macro = self.press_release() + self.scrolls(12)
+
+        with mock.patch.object(app_module, "ProfileDialog") as dialog:
+            self.app._convert_macro()
+
+        self.assertIn(
+            "12 scroll events could not be converted",
+            dialog.call_args.kwargs["note"],
+        )
+
+    def test_a_converted_step_carries_every_action_card_field(self):
+        self.app.last_macro = self.press_release()
+
+        with mock.patch.object(app_module, "ProfileDialog") as dialog:
+            self.app._convert_macro()
+
+        converted = dialog.call_args.kwargs["staged"][1][0]
+        self.assertEqual(
+            set(converted), set(settings_to_action(PressSettings()))
+        )
+
+
+class MacroConvertDialogTests(unittest.TestCase):
+    """The converted steps land in the editor's working list, not on disk."""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest("Tk display unavailable: %s" % exc)
+        self.addCleanup(self.root.destroy)
+        self.directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        patcher = mock.patch.multiple(
+            profiles_module,
+            PROFILE_DIR=self.directory,
+            PROFILE_FILE=self.directory / "profiles.json",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        profiles_module.save_profiles(
+            {
+                "Recorded macro": {
+                    "actions": [
+                        settings_to_action(PressSettings(input_type="keyboard", key="z"))
+                    ]
+                }
+            }
+        )
+        with mock.patch.object(app_module.AutoClickerApp, "_start_hotkey_listener"), \
+             mock.patch.object(app_module.AutoClickerApp, "_check_for_updates"):
+            self.app = app_module.AutoClickerApp(self.root)
+        self.steps, self.report = macro_module.convert_to_steps(
+            [
+                {"type": "key", "action": "press", "key": "a", "delay_ms": 0},
+                {"type": "key", "action": "release", "key": "a", "delay_ms": 90},
+                {"type": "scroll", "x": 0, "y": 0, "dx": 0, "dy": -1, "delay_ms": 10},
+            ]
+        )
+        self.dialog = app_module.ProfileDialog(
+            self.app, staged=("Recorded macro", self.steps), note=self.report.summary()
+        )
+        self.addCleanup(self._close_dialog)
+
+    def _close_dialog(self):
+        try:
+            self.dialog.win.destroy()
+        except tk.TclError:
+            pass
+
+    def test_the_draft_gets_a_name_no_stored_profile_holds(self):
+        self.assertEqual(self.dialog.selected, "Recorded macro (2)")
+        self.assertEqual(self.dialog.name_var.get(), "Recorded macro (2)")
+
+    def test_the_working_list_is_a_copy_of_the_conversion(self):
+        self.assertEqual(self.dialog.steps, self.steps)
+        self.assertIsNot(self.dialog.steps, self.steps)
+        self.assertIsNot(self.dialog.steps[0], self.steps[0])
+
+    def test_the_draft_counts_as_unsaved_work(self):
+        self.assertTrue(self.dialog.unsaved_changes())
+
+    def test_nothing_is_written_until_save_steps(self):
+        stored = profiles_module.load_profiles()
+
+        self.assertEqual(list(stored), ["Recorded macro"])
+        self.assertEqual(
+            [step["key"] for step in stored["Recorded macro"]["actions"]], ["z"]
+        )
+
+    def test_the_report_shows_over_the_step_list(self):
+        self.assertIn(
+            "1 scroll event could not be converted", self.dialog.preview_var.get()
+        )
+
+    def test_save_steps_writes_the_new_profile_and_leaves_the_old_one_alone(self):
+        self.dialog.save_steps()
+
+        stored = profiles_module.load_profiles()
+        self.assertEqual(sorted(stored), ["Recorded macro", "Recorded macro (2)"])
+        self.assertEqual(
+            [step["key"] for step in stored["Recorded macro"]["actions"]], ["z"]
+        )
+        saved = stored["Recorded macro (2)"]["actions"]
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["key"], "a")
+        self.assertTrue(saved[0]["hold_mode"])
+        self.assertFalse(self.dialog.unsaved_changes())
+        self.assertEqual(self.dialog.step_list.get(0), "1. Key A · hold 90 ms")
+
+
+class ConvertedSingleStepLoadTests(unittest.TestCase):
+    """A one-step profile runs the key it stores, not whatever the card defaults to."""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest("Tk display unavailable: %s" % exc)
+        self.addCleanup(self.root.destroy)
+        self.directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        patcher = mock.patch.multiple(
+            profiles_module,
+            PROFILE_DIR=self.directory,
+            PROFILE_FILE=self.directory / "profiles.json",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        profiles_module.save_profiles({})
+        with mock.patch.object(app_module.AutoClickerApp, "_start_hotkey_listener"), \
+             mock.patch.object(app_module.AutoClickerApp, "_check_for_updates"):
+            self.app = app_module.AutoClickerApp(self.root)
+
+    def recordable_keys(self):
+        """Every key name a recording can hold: the named keys and plain characters."""
+        names = set(macro_module._SPECIAL_KEYS.values())
+        names.update("abz09")
+        return sorted(names)
+
+    def loaded_key(self):
+        """The key the engine would receive for the profile just loaded."""
+        settings = self.app._collect_settings()
+        if self.app.pending_actions:
+            return [step["key"] for step in self.app.pending_actions], None
+        return [settings.key], settings.hold_duration_seconds
+
+    def test_every_recorded_key_reaches_the_engine(self):
+        for key in self.recordable_keys():
+            with self.subTest(key=key):
+                steps, _report = macro_module.convert_to_steps(
+                    [
+                        {"type": "key", "action": "press", "key": key, "delay_ms": 0},
+                        {"type": "key", "action": "release", "key": key, "delay_ms": 90},
+                    ]
+                )
+                profiles_module.save_profiles(
+                    profiles_module.with_steps({}, "Converted", steps)
+                )
+                dialog = app_module.ProfileDialog(self.app)
+                self.addCleanup(dialog.win.destroy)
+                dialog.select_profile("Converted")
+
+                dialog.load_profile()
+
+                self.assertEqual(self.loaded_key()[0], [key])
+
+    def test_a_step_the_card_cannot_name_is_not_written_into_the_card(self):
+        step = settings_to_action(PressSettings(input_type="keyboard", key="media_play"))
+        step["hold_mode"] = True
+        step["hold_duration_seconds"] = 0.09
+        profiles_module.save_profiles(profiles_module.with_steps({}, "Converted", [step]))
+        dialog = app_module.ProfileDialog(self.app)
+        self.addCleanup(dialog.win.destroy)
+        dialog.select_profile("Converted")
+        self.app.key_var.set("B")
+
+        dialog.load_profile()
+
+        keyed, _hold = self.loaded_key()
+        self.assertEqual(keyed, ["media_play"])
+        self.assertEqual(self.app.key_var.get(), "B")
+        self.assertIn("step 1 runs from the sequence", self.app.status_var.get())
+
+    def test_a_step_the_card_can_name_still_fills_the_card(self):
+        step = settings_to_action(PressSettings(input_type="keyboard", key="ctrl"))
+        profiles_module.save_profiles(profiles_module.with_steps({}, "Converted", [step]))
+        dialog = app_module.ProfileDialog(self.app)
+        self.addCleanup(dialog.win.destroy)
+        dialog.select_profile("Converted")
+
+        dialog.load_profile()
+
+        self.assertEqual(self.app.key_var.get(), "Ctrl")
+        self.assertEqual(self.loaded_key()[0], ["ctrl"])
+
+    def test_a_one_step_profile_keeps_its_hold_duration(self):
+        steps, _report = macro_module.convert_to_steps(
+            [
+                {"type": "key", "action": "press", "key": "a", "delay_ms": 0},
+                {"type": "key", "action": "release", "key": "a", "delay_ms": 250},
+            ]
+        )
+        profiles_module.save_profiles(profiles_module.with_steps({}, "Converted", steps))
+        dialog = app_module.ProfileDialog(self.app)
+        self.addCleanup(dialog.win.destroy)
+        dialog.select_profile("Converted")
+
+        dialog.load_profile()
+
+        keyed, hold = self.loaded_key()
+        self.assertEqual(keyed, ["a"])
+        self.assertAlmostEqual(hold, 0.25)
+
+
 class VersionTests(unittest.TestCase):
     def test_app_reports_the_version_the_updater_checks(self):
-        self.assertEqual(updater.CURRENT_VERSION, "2.0.8")
-        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.8")
+        self.assertEqual(updater.CURRENT_VERSION, "2.0.9")
+        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.9")
 
 
 class UpdaterTests(unittest.TestCase):

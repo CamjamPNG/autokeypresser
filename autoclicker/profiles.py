@@ -3,6 +3,8 @@ import json
 import math
 from pathlib import Path
 
+from .keys import key_display, modifier_fits_card
+
 PROFILE_DIR = Path.home() / ".autokeypresser"
 PROFILE_FILE = PROFILE_DIR / "profiles.json"
 
@@ -100,14 +102,35 @@ def with_step_delay(actions, index, milliseconds):
     return steps
 
 
+def action_fits_card(action):
+    """True when the action card can name this action's key and every modifier.
+
+    A single-step profile is loaded into the card and run from what the card
+    collects, and the card falls back to its own defaults for anything it cannot
+    name - a keyboard step whose key it has no entry for would send "A" instead,
+    and a modifier it has no checkbox for would be dropped. Such a step stays
+    queued, so the engine receives what the profile stores.
+    """
+    if not isinstance(action, dict) or action.get("input_type") != "keyboard":
+        return True
+    if key_display(action.get("key")) is None:
+        return False
+    return all(modifier_fits_card(name) for name in action.get("modifiers") or [])
+
+
 def sequence_actions(actions):
     """The queued steps a run needs, or an empty list for one plain step.
 
     A single step that carries its own delay stays in the queue, because the
-    delay lives on the step and the action card has no field of its own.
+    delay lives on the step and the action card has no field of its own. So does
+    a step the card cannot name, which would otherwise run as the card's default.
     """
     steps = list(actions)
-    if len(steps) > 1 or (steps and step_delay_seconds(steps[0]) is not None):
+    if len(steps) > 1:
+        return copy.deepcopy(steps)
+    if steps and (
+        step_delay_seconds(steps[0]) is not None or not action_fits_card(steps[0])
+    ):
         return copy.deepcopy(steps)
     return []
 
@@ -123,6 +146,21 @@ def with_steps(profiles, name, actions):
     profile["actions"] = copy.deepcopy(list(actions))
     updated[name] = profile
     return updated
+
+
+def unique_profile_name(profiles, base):
+    """A name no profile holds yet, so a new one is never written over an old one.
+
+    The first free name is the base itself, then "base (2)", "base (3)", and so
+    on, which reads as a new profile instead of a silent replacement.
+    """
+    name = (base or "").strip() or "Converted macro"
+    if name not in profiles:
+        return name
+    suffix = 2
+    while "%s (%d)" % (name, suffix) in profiles:
+        suffix += 1
+    return "%s (%d)" % (name, suffix)
 
 
 def stored_hotkey(profile):

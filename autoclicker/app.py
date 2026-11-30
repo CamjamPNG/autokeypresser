@@ -13,7 +13,7 @@ from . import macro, preflight, profiles, themes
 from .profiles import load_profiles, save_profiles
 from . import updater
 
-APP_NAME = "AutoKeyPresser 2.0.8"
+APP_NAME = "AutoKeyPresser 2.0.9"
 
 # The action card labels map one-to-one onto the engine's input_type values.
 INPUT_TYPES = {"Mouse": "mouse", "Keyboard": "keyboard", "Text": "text"}
@@ -411,6 +411,7 @@ class AutoClickerApp:
         self.pending_actions = []
         self.recorder = None
         self.last_macro = []
+        self.last_macro_name = ""
         self.macro_player = None
         self.current_theme = self._theme_for_name(self.config.get("theme", "Aurora"))
         self.style = ttk.Style(self.root)
@@ -1023,7 +1024,13 @@ class AutoClickerApp:
             text="Save",
             style="Ghost.TButton",
             command=self._save_macro,
-        ).grid(row=0, column=4, padx=(4, 0))
+        ).grid(row=0, column=4, padx=4)
+        ttk.Button(
+            macro_actions,
+            text="Convert to profile",
+            style="Secondary.TButton",
+            command=self._convert_macro,
+        ).grid(row=0, column=5, padx=(4, 0))
 
         # Footer -------------------------------------------------------------
         footer = ttk.Frame(shell, style="App.TFrame")
@@ -1040,7 +1047,7 @@ class AutoClickerApp:
         ttk.Label(footer, textvariable=self.status_var, style="Muted.TLabel").grid(
             row=0, column=1, sticky="w"
         )
-        ttk.Label(footer, text="v2.0.8  •  local by design", style="Quiet.TLabel").grid(
+        ttk.Label(footer, text="v2.0.9  •  local by design", style="Quiet.TLabel").grid(
             row=0, column=2, sticky="e"
         )
 
@@ -2300,6 +2307,7 @@ class AutoClickerApp:
         if not self.recorder or not self.recorder.recording:
             return
         self.last_macro = self.recorder.stop()
+        self.last_macro_name = ""
         self.recorder = None
         self.record_button.config(text="Record", style="Record.TButton")
         self.macro_status_var.set("Recorded %d actions" % len(self.last_macro))
@@ -2349,6 +2357,22 @@ class AutoClickerApp:
         except OSError as exc:
             messagebox.showerror(APP_NAME, "Could not save macro:\n%s" % exc)
 
+    def _convert_macro(self):
+        """Fold the loaded or recorded macro into editable profile steps."""
+        if not self.last_macro:
+            messagebox.showwarning(APP_NAME, "Record or load a macro first.")
+            return
+        steps, report = macro.convert_to_steps(self.last_macro)
+        if not steps:
+            messagebox.showwarning(
+                APP_NAME,
+                "This recording has no clicks or key presses to convert.\n\n%s"
+                % report.summary(),
+            )
+            return
+        self.macro_status_var.set("Converted %d steps - review them under Profiles" % len(steps))
+        self._open_profiles((self.last_macro_name or "Recorded macro", steps), report.summary())
+
     def _load_macro(self, path=None):
         if path is None:
             path = filedialog.askopenfilename(
@@ -2362,6 +2386,7 @@ class AutoClickerApp:
             messagebox.showerror(APP_NAME, "Could not load macro:\n%s" % exc)
             return
         self.last_macro = payload["actions"]
+        self.last_macro_name = str(payload.get("name") or "").strip()
         self.macro_status_var.set(
             "Loaded %s (%d actions)" % (payload.get("name", "macro"), len(self.last_macro))
         )
@@ -2567,8 +2592,8 @@ class AutoClickerApp:
         self._draw_brand_mark()
         self._update_status_visual()
 
-    def _open_profiles(self):
-        return ProfileDialog(self)
+    def _open_profiles(self, staged=None, note=""):
+        return ProfileDialog(self, staged=staged, note=note)
 
 
 class ProfileDialog:
@@ -2578,8 +2603,9 @@ class ProfileDialog:
     renders the working list and decides when to write it back.
     """
 
-    def __init__(self, app):
+    def __init__(self, app, staged=None, note=""):
         self.app = app
+        self.note = note
         self.profiles = load_profiles()
         self.selected = None
         self.loaded = None
@@ -2590,6 +2616,8 @@ class ProfileDialog:
         self._loading_hotkey = False
         self._syncing = False
         self._build()
+        if staged:
+            self.stage_steps(*staged)
 
     # ------------------------------------------------------------- widgets
     def _build(self):
@@ -2883,6 +2911,22 @@ class ProfileDialog:
         self._show_hotkey(self.saved_hotkey)
         self._render()
 
+    def stage_steps(self, name, steps):
+        """Show steps under an unused profile name without writing them to disk.
+
+        The list is the dialog's working copy only: nothing is saved until Save
+        steps, so a conversion never silently overwrites a stored profile.
+        """
+        self.selected = profiles.unique_profile_name(self.profiles, name)
+        self.name_var.set(self.selected)
+        self.saved_steps = []
+        self.saved_hotkey = None
+        self._show_hotkey(None)
+        self.steps = copy.deepcopy(list(steps))
+        self._render()
+        if self.note:
+            self.preview_var.set(self.note)
+
     def select_step(self, index):
         self.step_list.selection_clear(0, tk.END)
         if 0 <= index < len(self.steps):
@@ -3016,6 +3060,7 @@ class ProfileDialog:
             None if hotkey is None else hotkey_label(*hotkey),
         )
         save_profiles(self.profiles)
+        self.names.set(tuple(sorted(self.profiles)))
         self.saved_steps = copy.deepcopy(self.steps)
         self.saved_hotkey = hotkey
         if (
@@ -3027,6 +3072,7 @@ class ProfileDialog:
             self.queued = copy.deepcopy(self.app.pending_actions)
         else:
             self.loaded = None
+        self._highlight(self.selected)
         self._render()
         self.app._sync_profile_hotkeys()
         self.app.status_var.set("Steps saved: %s" % self.selected)
@@ -3111,11 +3157,19 @@ class ProfileDialog:
             return
         if not self._discard_pending():
             return
-        self.app._apply_action(actions[0])
         self.app.pending_actions = profiles.sequence_actions(actions)
         self.loaded = name
         self.queued = copy.deepcopy(self.app.pending_actions)
-        self.app.status_var.set("Profile loaded: %s" % name)
+        if profiles.action_fits_card(actions[0]):
+            self.app._apply_action(actions[0])
+            self.app.status_var.set("Profile loaded: %s" % name)
+        else:
+            # The card has no field for this step, so it is left as it was rather
+            # than filled with a nearby key: the queued sequence the engine runs
+            # and the step list above are the only account of what will be sent.
+            self.app.status_var.set(
+                "Profile loaded: %s - step 1 runs from the sequence" % name
+            )
         if run:
             self.win.destroy()
             self.app._start()
