@@ -691,5 +691,184 @@ class DeadlineSlackTests(unittest.TestCase):
         self.assertEqual(statuses[-1], ("done", 1))
 
 
+class DragTests(unittest.TestCase):
+    """A drag is one gesture: press, travel, release - and the release always runs."""
+
+    def drag_settings(self, **overrides):
+        settings = make_engine(
+            input_type="mouse",
+            mouse_button="left",
+            use_fixed_position=True,
+            fixed_x=100,
+            fixed_y=200,
+            drag={"to_x": 400, "to_y": 200, "duration_ms": 40},
+            interval_seconds=0,
+            repeat_until_stopped=False,
+            repeat_count=1,
+        )
+        for key, value in overrides.items():
+            setattr(settings, key, value)
+        return settings
+
+    @staticmethod
+    def gesture(pyautogui_mock):
+        """Only the press, the moves, and the release, in the order they arrived."""
+        return [
+            call
+            for call in pyautogui_mock.mock_calls
+            if call[0] in ("mouseDown", "moveTo", "mouseUp")
+        ]
+
+    def test_a_drag_presses_moves_and_releases_in_that_order(self):
+        settings = self.drag_settings(mouse_button="right")
+
+        with mock.patch("autoclicker.engine.pyautogui") as pg:
+            PressEngine(settings, on_status=lambda _m: None)._press_action(settings)
+
+        calls = self.gesture(pg)
+        self.assertEqual(calls[0], mock.call.mouseDown(100, 200, button="right"))
+        self.assertEqual(calls[-1], mock.call.mouseUp(button="right"))
+        self.assertTrue(all(call[0] == "moveTo" for call in calls[1:-1]))
+        self.assertGreaterEqual(len(calls), 3)
+        # The last move lands exactly on the configured end point.
+        self.assertEqual(calls[-2], mock.call.moveTo(400, 200))
+
+    def test_a_drag_step_from_a_profile_dict_runs_the_same_gesture(self):
+        action = {
+            "input_type": "mouse",
+            "mouse_button": "middle",
+            "use_fixed_position": True,
+            "fixed_x": 10,
+            "fixed_y": 20,
+            "drag": {"to_x": 30, "to_y": 40, "duration_ms": 40},
+        }
+        engine = PressEngine(self.drag_settings(), on_status=lambda _m: None)
+
+        with mock.patch("autoclicker.engine.pyautogui") as pg:
+            engine._press_action(action)
+
+        calls = self.gesture(pg)
+        self.assertEqual(calls[0], mock.call.mouseDown(10, 20, button="middle"))
+        self.assertEqual(calls[-1], mock.call.mouseUp(button="middle"))
+        self.assertEqual(calls[-2], mock.call.moveTo(30, 40))
+
+    def test_the_travel_is_paced_by_its_duration(self):
+        short = PressEngine(self.drag_settings(), on_status=lambda _m: None)
+        long = PressEngine(
+            self.drag_settings(drag={"to_x": 400, "to_y": 200, "duration_ms": 100}),
+            on_status=lambda _m: None,
+        )
+
+        with mock.patch("autoclicker.engine.pyautogui") as pg:
+            short._press_action(short.settings)
+
+        with mock.patch("autoclicker.engine.pyautogui") as pg_long:
+            long._press_action(long.settings)
+
+        short_moves = self.gesture(pg)[1:-1]
+        long_moves = self.gesture(pg_long)[1:-1]
+        self.assertEqual(len(short_moves), 2)
+        self.assertEqual(len(long_moves), 5)
+        # Every move is on the line between the two points, in order, and none of
+        # them is the end point until the last one.
+        xs = [call.args[0] for call in long_moves]
+        self.assertEqual(xs, sorted(xs))
+        self.assertNotEqual(xs[0], 400)
+        self.assertTrue(all(call.args[1] == 200 for call in long_moves))
+
+    def test_a_stop_mid_drag_ends_the_travel_and_releases_once(self):
+        """A stop is interruptible; the release that pins the button is the next test."""
+        engine = PressEngine(self.drag_settings(), on_status=lambda _m: None)
+
+        with mock.patch("autoclicker.engine.pyautogui") as pg:
+            # The stop lands after the first move, as F12 or Stop would mid-drag.
+            pg.moveTo.side_effect = lambda *_args, **_kwargs: engine.stop()
+            engine._press_action(engine.settings)
+
+        self.assertEqual(pg.mouseDown.call_count, 1)
+        self.assertEqual(pg.mouseUp.call_count, 1)
+        # The travel was cut short instead of running to its end point.
+        self.assertEqual(pg.moveTo.call_count, 1)
+
+    def test_an_exception_during_the_travel_still_releases(self):
+        engine = PressEngine(self.drag_settings(), on_status=lambda _m: None)
+
+        with mock.patch("autoclicker.engine.pyautogui") as pg:
+            pg.moveTo.side_effect = RuntimeError("the display went away")
+            with self.assertRaises(RuntimeError):
+                engine._press_action(engine.settings)
+
+        self.assertEqual(pg.mouseDown.call_count, 1)
+        self.assertEqual(pg.mouseUp.call_count, 1)
+
+    def test_the_end_of_a_run_releases_the_button_once(self):
+        settings = self.drag_settings()
+        settings.actions = [
+            {"input_type": "mouse", "use_fixed_position": True,
+             "fixed_x": 100, "fixed_y": 200,
+             "drag": {"to_x": 400, "to_y": 200, "duration_ms": 20}}
+        ]
+        statuses = []
+
+        with mock.patch("autoclicker.engine.pyautogui") as pg:
+            engine = PressEngine(settings, on_status=statuses.append)
+            engine.start()
+            engine._thread.join(timeout=3)
+
+        self.assertFalse(engine.running)
+        self.assertEqual(engine.count, 1)
+        self.assertEqual(pg.mouseDown.call_count, 1)
+        self.assertEqual(pg.mouseUp.call_count, 1)
+        self.assertEqual(statuses[-1], ("done", 1))
+
+    def test_a_deadline_inside_a_drag_lets_the_drag_finish_and_then_stops(self):
+        """A drag in flight is the action in flight: it completes, then the run ends.
+
+        Cutting the travel at the deadline would land the target in a state
+        nobody scripted, so the deadline arrives after the drag, not inside it -
+        the same allowance a hold already gets, and at most one drag late.
+        """
+        settings = self.drag_settings(
+            drag={"to_x": 400, "to_y": 200, "duration_ms": 200},
+            repeat_until_stopped=True,
+            stop_after_seconds=0.06,
+        )
+        statuses = []
+
+        with mock.patch("autoclicker.engine.pyautogui") as pg:
+            engine = PressEngine(settings, on_status=statuses.append)
+            engine.start()
+            engine._thread.join(timeout=3)
+
+        self.assertFalse(engine.running)
+        self.assertEqual(engine.count, 1)
+        self.assertEqual(pg.mouseUp.call_count, 1)
+        # Every slice of the travel ran and the pointer reached the end point.
+        self.assertEqual(pg.moveTo.call_count, 10)
+        self.assertEqual(pg.moveTo.call_args, mock.call(400, 200))
+        # The deadline still ended the run, one drag later than the limit.
+        self.assertIn("limit", [message for message, _ in statuses])
+        self.assertEqual(statuses[-1], ("done", 1))
+
+    def test_a_plain_mouse_step_never_presses_or_releases(self):
+        settings = self.drag_settings(drag={})
+
+        with mock.patch("autoclicker.engine.pyautogui") as pg:
+            PressEngine(settings, on_status=lambda _m: None)._press_action(settings)
+
+        self.assertEqual(pg.mouseDown.call_count, 0)
+        self.assertEqual(pg.mouseUp.call_count, 0)
+        self.assertEqual(pg.click.call_count, 1)
+
+    def test_a_drag_with_a_broken_payload_runs_as_the_click_it_was(self):
+        for payload in ({}, None, {"to_x": "far"}, {"to_x": 1, "to_y": 2, "duration_ms": "soon"}):
+            settings = self.drag_settings(drag=payload)
+            with mock.patch("autoclicker.engine.pyautogui") as pg:
+                PressEngine(settings, on_status=lambda _m: None)._press_action(settings)
+
+            self.assertEqual(pg.mouseDown.call_count, 0, payload)
+            self.assertEqual(pg.click.call_count, 1, payload)
+
+
 if __name__ == "__main__":
     unittest.main()

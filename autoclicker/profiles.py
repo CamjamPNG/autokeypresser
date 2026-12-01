@@ -10,6 +10,11 @@ PROFILE_FILE = PROFILE_DIR / "profiles.json"
 
 DELAY_FIELD = "delay_ms"
 HOTKEY_FIELD = "hotkey"
+# A drag rides on a mouse step as this one key, so a build that does not know it
+# reads the step as the click it already was.
+DRAG_FIELD = "drag"
+DRAG_DEFAULT_MS = 400
+DRAG_MAX_MS = 60000
 
 
 def load_profiles():
@@ -102,6 +107,34 @@ def with_step_delay(actions, index, milliseconds):
     return steps
 
 
+def drag_spec(action):
+    """The drag a step carries as (to_x, to_y, seconds), or None for a plain press.
+
+    A step without the key, or with a payload this build cannot read, is the
+    click it was before: the start point comes from the step's own fixed
+    position, so an unreadable payload never turns into a drag across the screen.
+    """
+    raw = (
+        action.get(DRAG_FIELD)
+        if isinstance(action, dict)
+        else getattr(action, DRAG_FIELD, None)
+    )
+    if not isinstance(raw, dict):
+        return None
+    try:
+        to_x = int(raw["to_x"])
+        to_y = int(raw["to_y"])
+        milliseconds = float(raw.get("duration_ms", DRAG_DEFAULT_MS))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not math.isfinite(milliseconds):
+        return None
+    # A negative travel cannot be honoured and an absurd one would hold the
+    # button down for minutes, so the payload is clamped to what a drag can mean.
+    milliseconds = min(max(milliseconds, 0.0), DRAG_MAX_MS)
+    return (to_x, to_y, milliseconds / 1000.0)
+
+
 def action_fits_card(action):
     """True when the action card can name this action's key and every modifier.
 
@@ -109,13 +142,29 @@ def action_fits_card(action):
     collects, and the card falls back to its own defaults for anything it cannot
     name - a keyboard step whose key it has no entry for would send "A" instead,
     and a modifier it has no checkbox for would be dropped. Such a step stays
-    queued, so the engine receives what the profile stores.
+    queued, so the engine receives what the profile stores. A drag needs the same
+    care: the card always presses at a fixed point and can only express a travel
+    it can put in its field, so any other drag stays queued too.
     """
-    if not isinstance(action, dict) or action.get("input_type") != "keyboard":
+    if not isinstance(action, dict):
         return True
-    if key_display(action.get("key")) is None:
-        return False
-    return all(modifier_fits_card(name) for name in action.get("modifiers") or [])
+    if action.get("input_type") == "keyboard":
+        if key_display(action.get("key")) is None:
+            return False
+        return all(modifier_fits_card(name) for name in action.get("modifiers") or [])
+    if action.get("input_type", "mouse") != "mouse":
+        return True
+    spec = drag_spec(action)
+    if spec is None:
+        return True
+    stored = (action.get(DRAG_FIELD) or {}).get("duration_ms", DRAG_DEFAULT_MS)
+    return (
+        bool(action.get("use_fixed_position"))
+        and action.get("mouse_button", "left") in ("left", "right", "middle")
+        # The card's own field, not drag_spec's clamp: a travel it cannot hold is
+        # a step it cannot run, and saying otherwise lets it fail at Start.
+        and 1 <= round(float(stored)) <= DRAG_MAX_MS
+    )
 
 
 def sequence_actions(actions):

@@ -11,6 +11,23 @@ published GitHub release notes and the repository history.
 
 ### Added
 
+- Drag mode beside Mouse, Keyboard, and Text in the Action card, for the gestures a
+  click at a point cannot express: a slider, a window move, a file dragged onto a
+  folder. The card takes the start point, the end point, the button, and a travel time
+  in milliseconds, and the engine presses at the start, moves to the end in small
+  steps over that time, and releases. The release is guaranteed: it sits in a `finally`
+  around the press and the travel, so Stop or F12 mid-drag, a failed move, the
+  stop-after deadline, or the end of the run all release the button before the run
+  ends. A drag in flight counts as the action in flight for the stop-after deadline
+  the same way a hold does: it finishes at the pace it was given and the deadline
+  ends the run afterwards, so a run may last up to one drag longer than its limit
+  instead of a slider snapping back mid-travel. A drag step is stored as an
+  optional `"drag"` key on the action (`to_x`, `to_y`, `duration_ms`), so every profile
+  written before this change loads and runs exactly as it did, and an older build
+  reading a newer `profiles.json` ignores the key and performs the click it always did.
+  The step list names it, as in `3. Drag Left button (100, 200) → (400, 200) · 400 ms
+  travel`, and a step the card cannot reproduce stays queued and runs from what the
+  profile stores.
 - Text mode beside Mouse and Keyboard in the Action card. A whole printable string is
   sent through `pyautogui.write` as one action, so typing a sentence, a URL, or a
   command line is a single step instead of one key press per character. Text actions

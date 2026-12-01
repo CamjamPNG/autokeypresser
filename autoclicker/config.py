@@ -21,6 +21,7 @@ DEFAULTS = {
     "use_fixed_position": False,
     "x": "0",
     "y": "0",
+    "drag": {},
     "hold_mode": False,
     "hold_duration_ms": "50",
     "randomize_interval": False,
