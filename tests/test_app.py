@@ -2986,6 +2986,36 @@ class DragCardTests(unittest.TestCase):
         box.showerror.assert_not_called()
         player.assert_called_once()
 
+    def test_a_hotkey_start_does_not_fill_the_card_with_a_step_it_would_refuse(self):
+        """The hotkey path is the second reader of a hand-edited profile."""
+        stored = {
+            "input_type": "mouse",
+            "mouse_button": "left",
+            "use_fixed_position": True,
+            "fixed_x": 100,
+            "fixed_y": 200,
+            "drag": {"to_x": 400, "to_y": 200, "duration_ms": 0},
+        }
+        with mock.patch.multiple(
+            profiles_module,
+            PROFILE_DIR=self.directory,
+            PROFILE_FILE=self.directory / "profiles.json",
+        ):
+            profiles_module.save_profiles({"Odd": {"actions": [stored]}})
+            with mock.patch.object(app_module, "messagebox") as box, \
+                 mock.patch.object(app_module, "PressEngine") as engine_class:
+                self.app._start_profile("Odd")
+
+        box.showerror.assert_not_called()
+        engine_class.assert_called_once()
+        # The stored step reaches the engine untouched, so the travel of 0 is
+        # the engine's business, not a reason to refuse the profile.
+        self.assertEqual(engine_class.call_args.args[0].actions, [stored])
+        # Nothing was written into the card for it.
+        self.assertEqual(
+            self.app.drag_duration_var.get(), str(profiles_module.DRAG_DEFAULT_MS)
+        )
+
     def test_the_config_remembers_a_drag_and_comes_back_to_it(self):
         with mock.patch.multiple(
             config_module,

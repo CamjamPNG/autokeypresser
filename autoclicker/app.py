@@ -2212,7 +2212,11 @@ class AutoClickerApp:
         if not actions:
             self.status_var.set("'%s' has no steps to run" % name)
             return
-        self._apply_action(actions[0])
+        # A step the card cannot name is left out of it: the queued sequence runs
+        # it as the profile stores it, while filling the card with that step would
+        # only give Start a value the card itself refuses.
+        if profiles.action_fits_card(actions[0]):
+            self._apply_action(actions[0])
         self.pending_actions = profiles.sequence_actions(actions)
         self._start()
 
