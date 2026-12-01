@@ -6,12 +6,17 @@ from dataclasses import dataclass, field
 
 import pyautogui
 
-from .profiles import step_delay_seconds
+from .profiles import drag_spec, step_delay_seconds
 
 # A deadline check can only be as precise as the clock it reads. Windows' CPython 3.12
 # monotonic clock is GetTickCount64 at a 15.625 ms resolution, so this floor keeps the
 # check honest on the sub-millisecond clocks and the real resolution is used elsewhere.
 _MIN_DEADLINE_SLACK_SECONDS = 0.001
+
+# How far a drag travels between two positions. Small enough that a slider or a
+# window follows the pointer instead of jumping, and coarse enough that a stop
+# lands between two moves instead of after the whole travel.
+_DRAG_SLICE_SECONDS = 0.02
 
 
 @dataclass
@@ -29,6 +34,7 @@ class PressSettings:
     fixed_x: int = 0
     fixed_y: int = 0
     actions: list = field(default_factory=list)
+    drag: dict = field(default_factory=dict)  # to_x / to_y / duration_ms, empty for a click
     hold_mode: bool = False
     hold_duration_seconds: float = 0.05
     randomize_interval: bool = False
@@ -90,7 +96,7 @@ class PressEngine:
                 for position, action in enumerate(actions):
                     if self._stop_event.is_set() or self._limit_hit(deadline):
                         break
-                    self._press_action(action)
+                    self._press_action(action, deadline)
                     self.count += 1
                     done += 1
                     self.on_status(("status", self.count))
@@ -192,7 +198,7 @@ class PressEngine:
     def _press_once(self):
         self._press_action(self.settings)
 
-    def _press_action(self, action):
+    def _press_action(self, action, deadline=None):
         if isinstance(action, PressSettings):
             value = lambda name, default=None: getattr(action, name, default)
         else:
@@ -212,6 +218,13 @@ class PressEngine:
                 if value("use_fixed_position", False)
                 else pyautogui.position()
             )
+            drag = drag_spec(action)
+            if drag is not None:
+                # A drag is its own gesture: it replaces the click or the hold
+                # rather than stacking on top of one, and it starts where this
+                # step says its press belongs.
+                self._drag(x, y, drag, value("mouse_button", "left"), deadline)
+                return
             if hold:
                 pyautogui.moveTo(x, y)
                 pyautogui.mouseDown(button=value("mouse_button", "left"))
@@ -242,6 +255,44 @@ class PressEngine:
                     pyautogui.hotkey(*modifiers, key)
                 else:
                     pyautogui.press(key)
+
+    def _drag(self, start_x, start_y, spec, button, deadline):
+        """Press at the start point, travel to the end, and always release.
+
+        The release sits in a finally so no path can leave the button down: a
+        stop, the deadline, or an exception thrown by the motion all pass through
+        it. The release is unconditional on purpose - one press that failed
+        halfway still gets its release, and releasing a button that is not down
+        does nothing, while a button left down owns the whole desktop.
+        """
+        to_x, to_y, seconds = spec
+        try:
+            pyautogui.mouseDown(int(start_x), int(start_y), button=button)
+            self._travel(int(start_x), int(start_y), to_x, to_y, seconds, deadline)
+        finally:
+            pyautogui.mouseUp(button=button)
+
+    def _travel(self, start_x, start_y, to_x, to_y, seconds, deadline):
+        """Move from the start to the end over seconds, a slice at a time.
+
+        Sliced rather than handed to pyautogui's own duration so a stop or the
+        deadline lands between two moves and the release that follows is prompt
+        instead of waiting out the rest of a long travel.
+        """
+        if seconds <= 0 or (start_x, start_y) == (to_x, to_y):
+            pyautogui.moveTo(to_x, to_y)
+            return
+        slices = max(1, int(round(seconds / _DRAG_SLICE_SECONDS)))
+        slice_seconds = seconds / slices
+        for step in range(1, slices + 1):
+            if deadline is not None and self._limit_hit(deadline):
+                return
+            if self._stop_event.wait(slice_seconds):
+                return
+            pyautogui.moveTo(
+                round(start_x + (to_x - start_x) * step / slices),
+                round(start_y + (to_y - start_y) * step / slices),
+            )
 
     def _next_interval(self, default, action=None):
         """The pause after action: its own delay, else the global interval.

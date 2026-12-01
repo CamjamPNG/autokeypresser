@@ -21,6 +21,7 @@ from autoclicker.app import (
     InvalidSettings,
     build_hotkey,
     checked_delay,
+    checked_drag,
     checked_step_delay,
     checked_stop_after,
     checked_text,
@@ -1854,8 +1855,8 @@ class ConvertedSingleStepLoadTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_app_reports_the_version_the_updater_checks(self):
-        self.assertEqual(updater.CURRENT_VERSION, "2.0.9")
-        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.9")
+        self.assertEqual(updater.CURRENT_VERSION, "2.0.10")
+        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.10")
 
 
 class UpdaterTests(unittest.TestCase):
@@ -2722,6 +2723,298 @@ class ProfileHotkeyLifecycleTests(HotkeyAppTestCase):
         self.assert_single_live_listener(["<f12>", "<f6>"])
         self.assertEqual(self.app.profile_hotkeys, {})
         self.assertEqual(profiles_module.load_profiles(), {})
+
+
+class DragValidationTests(unittest.TestCase):
+    def test_builds_the_stored_payload(self):
+        self.assertEqual(
+            checked_drag(" 400 ", "200", "250"),
+            {"to_x": 400, "to_y": 200, "duration_ms": 250},
+        )
+
+    def test_rejects_anything_that_is_not_a_whole_number(self):
+        for values in (("far", "200", "300"), ("400", "", "300"), ("400", "200", "soon")):
+            with self.assertRaises(InvalidSettings):
+                checked_drag(*values)
+
+    def test_never_accepts_a_travel_of_zero_or_past_the_maximum(self):
+        for milliseconds in ("0", "-50", "60001"):
+            with self.assertRaises(InvalidSettings):
+                checked_drag("400", "200", milliseconds)
+
+    def test_the_drag_mode_label_maps_to_a_mouse_action(self):
+        self.assertEqual(input_type_for("Drag"), "mouse")
+        self.assertEqual(mode_for("mouse", drag=True), "Drag")
+        self.assertEqual(mode_for("mouse"), "Mouse")
+
+
+class DragStepLabelTests(unittest.TestCase):
+    def drag_action(self, **overrides):
+        settings = PressSettings(
+            input_type="mouse",
+            mouse_button="left",
+            use_fixed_position=True,
+            fixed_x=100,
+            fixed_y=200,
+            drag={"to_x": 400, "to_y": 200, "duration_ms": 400},
+        )
+        for key, value in overrides.items():
+            setattr(settings, key, value)
+        return settings_to_action(settings)
+
+    def test_a_drag_step_names_both_points_the_button_and_the_travel(self):
+        self.assertEqual(
+            describe_step(2, self.drag_action()),
+            "3. Drag Left button (100, 200) → (400, 200) · 400 ms travel",
+        )
+
+    def test_a_drag_step_keeps_its_own_delay_suffix(self):
+        action = self.drag_action()
+        action["delay_ms"] = 2000
+
+        self.assertEqual(
+            describe_step(0, action),
+            "1. Drag Left button (100, 200) → (400, 200) · 400 ms travel · then waits 2000 ms",
+        )
+
+    def test_a_drag_does_not_report_a_hold_it_replaces(self):
+        action = self.drag_action(hold_mode=True)
+
+        self.assertNotIn("hold", describe_step(0, action))
+
+    def test_a_step_without_the_key_is_still_a_click(self):
+        action = self.drag_action()
+        del action["drag"]
+
+        self.assertEqual(describe_step(0, action), "1. Mouse Left single click, at (100, 200)")
+
+
+class DragProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        patcher = mock.patch.multiple(
+            profiles_module,
+            PROFILE_DIR=self.directory,
+            PROFILE_FILE=self.directory / "profiles.json",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def drag_action(self):
+        return settings_to_action(
+            PressSettings(
+                input_type="mouse",
+                mouse_button="left",
+                use_fixed_position=True,
+                fixed_x=100,
+                fixed_y=200,
+                drag={"to_x": 400, "to_y": 200, "duration_ms": 400},
+            )
+        )
+
+    def test_a_drag_step_round_trips_through_a_profile(self):
+        action = self.drag_action()
+        profiles_module.save_profiles({"Slider": {"actions": [action]}})
+
+        restored = profiles_module.load_profiles()["Slider"]["actions"][0]
+
+        self.assertEqual(restored, action)
+        self.assertEqual(restored["input_type"], "mouse")
+        self.assertEqual(
+            restored["drag"], {"to_x": 400, "to_y": 200, "duration_ms": 400}
+        )
+        self.assertEqual(profiles_module.drag_spec(restored), (400, 200, 0.4))
+
+    def test_a_lone_drag_the_card_can_express_runs_from_the_card(self):
+        action = self.drag_action()
+
+        self.assertTrue(profiles_module.action_fits_card(action))
+        self.assertEqual(profiles_module.sequence_actions([action]), [])
+
+    def test_a_drag_sequence_is_queued_step_for_step(self):
+        actions = [self.drag_action(), self.drag_action()]
+
+        queued = profiles_module.sequence_actions(actions)
+
+        self.assertEqual(queued, actions)
+        self.assertEqual(
+            profiles_module.drag_spec(queued[1]), (400, 200, 0.4)
+        )
+
+    def test_a_profile_written_before_drag_loads_and_runs_as_a_click(self):
+        legacy = {
+            "input_type": "mouse",
+            "mouse_button": "right",
+            "key": "a",
+            "modifiers": [],
+            "click_type": "double",
+            "use_fixed_position": True,
+            "fixed_x": 12,
+            "fixed_y": 34,
+            "hold_mode": False,
+            "hold_duration_seconds": 0.05,
+            "randomize_interval": False,
+            "random_min_seconds": 0.05,
+            "random_max_seconds": 0.15,
+        }
+        profiles_module.save_profiles({"Old": {"actions": [legacy]}})
+
+        restored = profiles_module.load_profiles()["Old"]["actions"][0]
+
+        self.assertEqual(restored, legacy)
+        self.assertIsNone(profiles_module.drag_spec(restored))
+        self.assertTrue(profiles_module.action_fits_card(restored))
+        self.assertEqual(
+            describe_step(0, restored), "1. Mouse Right double click, at (12, 34)"
+        )
+
+    def test_a_hand_written_drag_the_card_cannot_reproduce_stays_queued(self):
+        step = {
+            "input_type": "mouse",
+            "mouse_button": "left",
+            "use_fixed_position": False,
+            "fixed_x": 0,
+            "fixed_y": 0,
+            "drag": {"to_x": 10, "to_y": 10, "duration_ms": 100},
+        }
+
+        self.assertFalse(profiles_module.action_fits_card(step))
+        self.assertEqual(profiles_module.sequence_actions([step]), [step])
+
+    def test_an_unreadable_drag_payload_is_the_click_it_was(self):
+        for payload in (None, {}, "far", {"to_x": "a"}, {"to_y": 2, "duration_ms": 10}):
+            step = {"input_type": "mouse", "drag": payload}
+            self.assertIsNone(profiles_module.drag_spec(step), payload)
+            self.assertTrue(profiles_module.action_fits_card(step), payload)
+
+    def test_a_hand_edited_travel_is_clamped_to_what_a_drag_can_mean(self):
+        step = {"input_type": "mouse", "drag": {"to_x": 1, "to_y": 2, "duration_ms": 999999}}
+        self.assertEqual(profiles_module.drag_spec(step), (1, 2, 60.0))
+
+        negative = {"input_type": "mouse", "drag": {"to_x": 1, "to_y": 2, "duration_ms": -5}}
+        self.assertEqual(profiles_module.drag_spec(negative), (1, 2, 0.0))
+
+
+class DragCardTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest("Tk display unavailable: %s" % exc)
+        self.addCleanup(self.root.destroy)
+        with mock.patch.object(app_module.AutoClickerApp, "_start_hotkey_listener"), \
+             mock.patch.object(app_module.AutoClickerApp, "_check_for_updates"):
+            self.app = app_module.AutoClickerApp(self.root)
+        self.directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        self.app.input_type_var.set("Drag")
+        self.app._refresh_action_fields()
+        self.app.x_var.set("100")
+        self.app.y_var.set("200")
+        self.app.drag_x_var.set("400")
+        self.app.drag_y_var.set("200")
+        self.app.drag_duration_var.set("400")
+
+    def test_the_card_collects_a_drag_step_from_its_own_fields(self):
+        action = self.app._current_action()
+
+        self.assertEqual(action["input_type"], "mouse")
+        self.assertTrue(action["use_fixed_position"])
+        self.assertEqual(action["fixed_x"], 100)
+        self.assertEqual(action["fixed_y"], 200)
+        self.assertEqual(
+            action["drag"], {"to_x": 400, "to_y": 200, "duration_ms": 400}
+        )
+        # The card and the step list agree about what would be saved.
+        self.assertEqual(
+            describe_step(0, action),
+            "1. Drag Left button (100, 200) → (400, 200) · 400 ms travel",
+        )
+
+    def test_choosing_drag_mode_makes_the_start_a_fixed_point(self):
+        self.app.cursor_mode_var.set("current")
+
+        self.app._refresh_action_fields()
+
+        self.assertEqual(self.app.cursor_mode_var.get(), "pick")
+
+    def test_a_drag_reaches_the_engine_on_start(self):
+        with mock.patch.object(app_module, "PressEngine") as engine_class:
+            self.app._start()
+
+        passed = engine_class.call_args.args[0]
+        self.assertEqual(passed.drag, {"to_x": 400, "to_y": 200, "duration_ms": 400})
+        self.assertEqual((passed.fixed_x, passed.fixed_y), (100, 200))
+        self.assertTrue(passed.use_fixed_position)
+
+    def test_travel_of_zero_is_refused_with_its_own_message(self):
+        self.app.drag_duration_var.set("0")
+
+        with mock.patch.object(app_module, "messagebox") as box, \
+             mock.patch.object(app_module, "PressEngine") as engine_class:
+            self.app._start()
+
+        self.assertEqual(
+            box.showerror.call_args.args[1],
+            "Drag travel must be between 1 and 60000 milliseconds.",
+        )
+        engine_class.assert_not_called()
+
+    def test_macro_playback_ignores_an_invalid_drag_travel(self):
+        self.app.drag_duration_var.set("0")
+        self.app.last_macro = [{"kind": "key", "key": "a", "action": "press", "at": 0.0}]
+
+        with mock.patch.object(app_module, "messagebox") as box, \
+             mock.patch.object(app_module.macro, "MacroPlayer") as player:
+            self.app._play_macro()
+
+        box.showerror.assert_not_called()
+        player.assert_called_once()
+
+    def test_the_config_remembers_a_drag_and_comes_back_to_it(self):
+        with mock.patch.multiple(
+            config_module,
+            CONFIG_DIR=self.directory,
+            CONFIG_FILE=self.directory / "config.json",
+            LEGACY_CONFIG_FILE=self.directory / "legacy.json",
+        ):
+            saved = self.app._collect_config()
+            self.assertEqual(
+                saved["drag"], {"to_x": "400", "to_y": "200", "duration_ms": "400"}
+            )
+            config_module.save_config(saved)
+            self.app.input_type_var.set("Mouse")
+            self.app.config = config_module.load_config()
+            self.app._apply_config()
+
+        self.assertEqual(self.app.input_type_var.get(), "Drag")
+        self.assertEqual(self.app.drag_x_var.get(), "400")
+        self.assertEqual(self.app.drag_duration_var.get(), "400")
+
+    def test_a_mouse_card_saves_no_drag_payload(self):
+        self.app.input_type_var.set("Mouse")
+        self.app._refresh_action_fields()
+
+        saved = self.app._collect_config()
+
+        self.assertEqual(saved["drag"], {})
+        self.assertEqual(mode_for(saved["input_type"], bool(saved["drag"])), "Mouse")
+
+    def test_a_drag_step_loads_back_into_the_card_that_saved_it(self):
+        action = self.app._current_action()
+        self.app.input_type_var.set("Mouse")
+        self.app.drag_x_var.set("0")
+        self.app.drag_y_var.set("0")
+        self.app.drag_duration_var.set("50")
+
+        self.app._apply_action(action)
+
+        self.assertEqual(self.app.input_type_var.get(), "Drag")
+        self.assertEqual(self.app.drag_x_var.get(), "400")
+        self.assertEqual(self.app.drag_y_var.get(), "200")
+        self.assertEqual(self.app.drag_duration_var.get(), "400")
+        self.assertEqual(self.app._current_action()["drag"], action["drag"])
 
 
 if __name__ == "__main__":

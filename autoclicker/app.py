@@ -13,10 +13,11 @@ from . import macro, preflight, profiles, themes
 from .profiles import load_profiles, save_profiles
 from . import updater
 
-APP_NAME = "AutoKeyPresser 2.0.9"
+APP_NAME = "AutoKeyPresser 2.0.10"
 
-# The action card labels map one-to-one onto the engine's input_type values.
-INPUT_TYPES = {"Mouse": "mouse", "Keyboard": "keyboard", "Text": "text"}
+# The action card labels map onto the engine's input_type values. Drag is a mouse
+# action carrying a `"drag"` payload, so it reaches the engine as one.
+INPUT_TYPES = {"Mouse": "mouse", "Keyboard": "keyboard", "Text": "text", "Drag": "mouse"}
 
 ACTION_FIELDS = (
     "mouse_button",
@@ -27,6 +28,7 @@ ACTION_FIELDS = (
     "use_fixed_position",
     "fixed_x",
     "fixed_y",
+    "drag",
     "hold_mode",
     "hold_duration_seconds",
     "randomize_interval",
@@ -47,9 +49,11 @@ def input_type_for(mode):
     return INPUT_TYPES.get(mode, "mouse")
 
 
-def mode_for(input_type):
+def mode_for(input_type, drag=False):
+    if drag and input_type == "mouse":
+        return "Drag"
     for mode, value in INPUT_TYPES.items():
-        if value == input_type:
+        if value == input_type and mode != "Drag":
             return mode
     return "Mouse"
 
@@ -118,6 +122,27 @@ def checked_stop_after(raw):
     return minutes or None
 
 
+def checked_drag(raw_x, raw_y, raw_ms):
+    """Return the drag payload a step stores, or raise InvalidSettings.
+
+    The travel is never zero: a drag that arrives at its end point in the same
+    call it left the start is a click with extra steps, and a slider or a window
+    needs the pointer to move through the space between.
+    """
+    try:
+        to_x = int(str(raw_x).strip())
+        to_y = int(str(raw_y).strip())
+        milliseconds = int(str(raw_ms).strip())
+    except (TypeError, ValueError):
+        raise InvalidSettings("Drag end point and travel must be whole numbers.")
+    if milliseconds < 1 or milliseconds > profiles.DRAG_MAX_MS:
+        raise InvalidSettings(
+            "Drag travel must be between 1 and %d milliseconds."
+            % profiles.DRAG_MAX_MS
+        )
+    return {"to_x": to_x, "to_y": to_y, "duration_ms": milliseconds}
+
+
 def describe_duration(seconds):
     """A run duration as the status line writes it, such as "45 min" or "90 s"."""
     seconds = float(seconds)
@@ -130,11 +155,17 @@ def describe_duration(seconds):
 
 
 def settings_to_action(settings):
-    """Freeze a PressSettings into the dict a profile stores."""
+    """Freeze a PressSettings into the dict a profile stores.
+
+    A step that is not a drag carries no `"drag"` key at all, so every profile
+    written before drags existed keeps exactly the shape it was saved with.
+    """
     action = {"input_type": settings.input_type}
     for name in ACTION_FIELDS:
         value = getattr(settings, name)
-        action[name] = list(value) if isinstance(value, list) else value
+        action[name] = copy.deepcopy(value) if isinstance(value, (list, dict)) else value
+    if not action.get("drag"):
+        action.pop("drag", None)
     return action
 
 
@@ -144,6 +175,7 @@ MODIFIER_LABELS = {"command": "Win/Cmd"}
 def describe_step(index, action):
     """One numbered line naming a profile step for the editor's list."""
     kind = action.get("input_type", "mouse")
+    drag = profiles.drag_spec(action) if kind == "mouse" else None
     if kind == "text":
         text = str(action.get("text", ""))
         label = "Type %s" % (text if len(text) <= 40 else text[:37] + "...")
@@ -155,6 +187,16 @@ def describe_step(index, action):
             for name in action.get("modifiers", [])
         ]
         label = "Key %s" % " + ".join(modifiers + [key])
+    elif drag is not None:
+        button = str(action.get("mouse_button", "left")).capitalize()
+        label = "Drag %s button (%s, %s) → (%d, %d) · %d ms travel" % (
+            button,
+            action.get("fixed_x", 0),
+            action.get("fixed_y", 0),
+            drag[0],
+            drag[1],
+            round(drag[2] * 1000),
+        )
     else:
         button = str(action.get("mouse_button", "left")).capitalize()
         clicks = "double" if action.get("click_type") == "double" else "single"
@@ -163,7 +205,7 @@ def describe_step(index, action):
         else:
             where = "at the cursor"
         label = "Mouse %s %s click, %s" % (button, clicks, where)
-    if action.get("hold_mode") and kind != "text":
+    if action.get("hold_mode") and kind != "text" and drag is None:
         held = round(float(action.get("hold_duration_seconds", 0.05)) * 1000)
         label += " · hold %d ms" % held
     delay = profiles.step_delay_seconds(action)
@@ -455,6 +497,9 @@ class AutoClickerApp:
         self.key_var = tk.StringVar(value="A")
         self.text_var = tk.StringVar()
         self.click_type_var = tk.StringVar(value="Single")
+        self.drag_x_var = tk.StringVar(value="0")
+        self.drag_y_var = tk.StringVar(value="0")
+        self.drag_duration_var = tk.StringVar(value=str(profiles.DRAG_DEFAULT_MS))
         self.repeat_mode_var = tk.StringVar(value="until")
         self.repeat_count_var = tk.StringVar(value="1")
         self.cursor_mode_var = tk.StringVar(value="current")
@@ -586,6 +631,14 @@ class AutoClickerApp:
             style="Segment.TRadiobutton",
             command=self._refresh_action_fields,
         ).grid(row=0, column=2)
+        ttk.Radiobutton(
+            mode,
+            text="Drag",
+            variable=self.input_type_var,
+            value="Drag",
+            style="Segment.TRadiobutton",
+            command=self._refresh_action_fields,
+        ).grid(row=0, column=3)
 
         action_fields = ttk.Frame(action, style="Panel.TFrame")
         action_fields.grid(row=1, column=0, sticky="ew")
@@ -661,6 +714,54 @@ class AutoClickerApp:
             style="CardMuted.TLabel",
         ).grid(row=1, column=1, sticky="w", pady=(6, 0))
         self.text_row.grid_remove()
+
+        self.drag_row = ttk.Frame(action_fields, style="Panel.TFrame")
+        self.drag_row.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(17, 0))
+        self.drag_row.grid_columnconfigure(8, weight=1)
+        ttk.Label(self.drag_row, text="DRAG TO", style="FieldLabel.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 10)
+        )
+        self.drag_pick_button = ttk.Button(
+            self.drag_row,
+            text="Pick end",
+            style="Secondary.TButton",
+            command=self._pick_drag_end,
+        )
+        self.drag_pick_button.grid(row=1, column=0, padx=(0, 8))
+        ttk.Label(self.drag_row, text="X", style="CardMuted.TLabel").grid(row=1, column=1)
+        self.drag_x_spin = ttk.Spinbox(
+            self.drag_row,
+            from_=-100000,
+            to=100000,
+            textvariable=self.drag_x_var,
+            width=7,
+        )
+        self.drag_x_spin.grid(row=1, column=2, padx=(5, 8))
+        ttk.Label(self.drag_row, text="Y", style="CardMuted.TLabel").grid(row=1, column=3)
+        self.drag_y_spin = ttk.Spinbox(
+            self.drag_row,
+            from_=-100000,
+            to=100000,
+            textvariable=self.drag_y_var,
+            width=7,
+        )
+        self.drag_y_spin.grid(row=1, column=4, padx=(5, 12))
+        ttk.Label(self.drag_row, text="TRAVEL", style="CardMuted.TLabel").grid(
+            row=1, column=5
+        )
+        self.drag_duration_spin = ttk.Spinbox(
+            self.drag_row,
+            from_=1,
+            to=profiles.DRAG_MAX_MS,
+            increment=50,
+            textvariable=self.drag_duration_var,
+            width=8,
+        )
+        self.drag_duration_spin.grid(row=1, column=6, padx=(5, 5))
+        ttk.Label(self.drag_row, text="ms", style="CardMuted.TLabel").grid(
+            row=1, column=7, sticky="w"
+        )
+        self.drag_row.grid_remove()
 
         # Timing card --------------------------------------------------------
         timing = ttk.Frame(left_column, style="Card.TFrame", padding=(20, 18))
@@ -1047,7 +1148,7 @@ class AutoClickerApp:
         ttk.Label(footer, textvariable=self.status_var, style="Muted.TLabel").grid(
             row=0, column=1, sticky="w"
         )
-        ttk.Label(footer, text="v2.0.9  •  local by design", style="Quiet.TLabel").grid(
+        ttk.Label(footer, text="v2.0.10  •  local by design", style="Quiet.TLabel").grid(
             row=0, column=2, sticky="e"
         )
 
@@ -1068,6 +1169,9 @@ class AutoClickerApp:
             self.y_var,
             self.hold_mode_var,
             self.hold_duration_var,
+            self.drag_x_var,
+            self.drag_y_var,
+            self.drag_duration_var,
             self.randomize_var,
             self.random_min_var,
             self.random_max_var,
@@ -1436,6 +1540,14 @@ class AutoClickerApp:
             else:
                 preview = typed if len(typed) <= 32 else typed[:29] + "..."
                 action = 'type "%s"' % preview
+        elif mode == "Drag":
+            action = "Drag %s (%s, %s) → (%s, %s)" % (
+                self.mouse_button_var.get(),
+                self.x_var.get() or "0",
+                self.y_var.get() or "0",
+                self.drag_x_var.get() or "0",
+                self.drag_y_var.get() or "0",
+            )
         else:
             action = "%s %s click" % (
                 self.mouse_button_var.get(),
@@ -1476,6 +1588,8 @@ class AutoClickerApp:
         )
         if mode in ("Keyboard", "Text"):
             position = "in the active app"
+        if mode == "Drag":
+            position = "in %s ms of travel" % (self.drag_duration_var.get() or "0")
         try:
             delay = int(self.start_delay_var.get() or 0)
         except ValueError:
@@ -1521,9 +1635,12 @@ class AutoClickerApp:
         self.stop_after_spin.state(["disabled"] if enabled else ["!disabled"])
 
     def _refresh_cursor_fields(self):
-        mouse_mode = self.input_type_var.get() == "Mouse"
+        mode = self.input_type_var.get()
+        mouse_mode = mode in ("Mouse", "Drag")
         for radio in (self.cursor_live_radio, self.cursor_fixed_radio):
             radio.state(["!disabled"] if mouse_mode else ["disabled"])
+        # A drag presses at a start point, so its start is always a fixed one.
+        self.cursor_live_radio.state(["disabled"] if mode == "Drag" else ["!disabled"])
         enabled = self.cursor_mode_var.get() == "pick" and mouse_mode
         for widget in (self.pick_button, self.x_spin, self.y_spin):
             widget.state(["!disabled"] if enabled else ["disabled"])
@@ -1541,7 +1658,8 @@ class AutoClickerApp:
     # ---------------------------------------------------------------- config
     def _apply_config(self):
         c = self.config
-        self.input_type_var.set(mode_for(c.get("input_type", "mouse")))
+        drag = c.get("drag") or {}
+        self.input_type_var.set(mode_for(c.get("input_type", "mouse"), bool(drag)))
         self.mouse_button_var.set(c.get("mouse_button", "left").title())
         display_key = next(
             (d for d, k in keymod.KEY_MAP if k == c.get("key")), "A"
@@ -1560,6 +1678,9 @@ class AutoClickerApp:
         self.cursor_mode_var.set("pick" if c.get("use_fixed_position") else "current")
         self.x_var.set(str(c.get("x", "0")))
         self.y_var.set(str(c.get("y", "0")))
+        self.drag_x_var.set(str(drag.get("to_x", "0")))
+        self.drag_y_var.set(str(drag.get("to_y", "0")))
+        self.drag_duration_var.set(str(drag.get("duration_ms", profiles.DRAG_DEFAULT_MS)))
         self.hold_mode_var.set(c.get("hold_mode", False))
         self.hold_duration_var.set(str(c.get("hold_duration_ms", "50")))
         self.randomize_var.set(c.get("randomize_interval", False))
@@ -1586,6 +1707,17 @@ class AutoClickerApp:
         c["use_fixed_position"] = self.cursor_mode_var.get() == "pick"
         c["x"] = self.x_var.get()
         c["y"] = self.y_var.get()
+        # Only a drag mode saves a payload, so the next launch comes back to the
+        # mode that was on screen instead of reading a remembered end point as one.
+        c["drag"] = (
+            {
+                "to_x": self.drag_x_var.get(),
+                "to_y": self.drag_y_var.get(),
+                "duration_ms": self.drag_duration_var.get(),
+            }
+            if self.input_type_var.get() == "Drag"
+            else {}
+        )
         c["hold_mode"] = self.hold_mode_var.get()
         c["hold_duration_ms"] = self.hold_duration_var.get()
         c["randomize_interval"] = self.randomize_var.get()
@@ -1599,17 +1731,22 @@ class AutoClickerApp:
     # ------------------------------------------------------------- behaviors
     def _refresh_action_fields(self):
         mode = self.input_type_var.get()
+        pointer_mode = mode in ("Mouse", "Drag")
         self.mouse_menu.state(
-            ["!disabled", "readonly"] if mode == "Mouse" else ["disabled"]
+            ["!disabled", "readonly"] if pointer_mode else ["disabled"]
         )
         self.key_menu.state(
             ["!disabled", "readonly"] if mode == "Keyboard" else ["disabled"]
         )
         self.click_type_menu.state(
-            ["disabled"] if mode == "Text" else ["!disabled", "readonly"]
+            ["disabled"] if mode in ("Text", "Drag") else ["!disabled", "readonly"]
         )
         for box in self.modifier_boxes.values():
             box.state(["!disabled"] if mode == "Keyboard" else ["disabled"])
+        # A drag presses at a start point and travels on its own, so the start is a
+        # fixed one the moment the mode is picked.
+        if mode == "Drag" and self.cursor_mode_var.get() != "pick":
+            self.cursor_mode_var.set("pick")
         # Text mode needs the room the pointer and key fields occupy, so it swaps
         # the whole block for one text entry; the other modes keep every field.
         text_mode = mode == "Text"
@@ -1633,7 +1770,11 @@ class AutoClickerApp:
             self.modifier_label.grid()
             self.modifier_row.grid()
             self.text_row.grid_remove()
-        self.hold_switch.configure(state="disabled" if mode == "Text" else "normal")
+        if mode == "Drag":
+            self.drag_row.grid()
+        else:
+            self.drag_row.grid_remove()
+        self.hold_switch.configure(state="disabled" if mode in ("Text", "Drag") else "normal")
         if hasattr(self, "cursor_mode_var"):
             self._refresh_cursor_fields()
         self._refresh_timing_fields()
@@ -1648,11 +1789,20 @@ class AutoClickerApp:
         self.cursor_mode_var.set("pick")
         self._refresh_cursor_fields()
 
+    def _pick_drag_end(self):
+        import pyautogui
+
+        x, y = pyautogui.position()
+        self.drag_x_var.set(str(int(x)))
+        self.drag_y_var.set(str(int(y)))
+
     def _collect_settings(
-        self, validate_text=True, validate_delay=True, validate_limit=True
+        self, validate_text=True, validate_delay=True, validate_limit=True,
+        validate_drag=True,
     ):
         s = self.settings
-        s.input_type = input_type_for(self.input_type_var.get())
+        mode = self.input_type_var.get()
+        s.input_type = input_type_for(mode)
         if s.input_type != "text":
             s.text = ""
         elif validate_text:
@@ -1673,6 +1823,21 @@ class AutoClickerApp:
         s.use_fixed_position = self.cursor_mode_var.get() == "pick"
         s.fixed_x = int(self.x_var.get() or 0)
         s.fixed_y = int(self.y_var.get() or 0)
+        if mode == "Drag" and s.input_type == "mouse":
+            # The start of a drag is the fixed point the card names, so the start
+            # fields must not depend on a cursor that has moved by the time it runs.
+            s.use_fixed_position = True
+            s.drag = (
+                checked_drag(
+                    self.drag_x_var.get(),
+                    self.drag_y_var.get(),
+                    self.drag_duration_var.get(),
+                )
+                if validate_drag
+                else {}
+            )
+        else:
+            s.drag = {}
         s.hold_mode = self.hold_mode_var.get()
         s.hold_duration_seconds = max(int(self.hold_duration_var.get() or 1) / 1000, 0.001)
         s.randomize_interval = self.randomize_var.get()
@@ -1693,7 +1858,10 @@ class AutoClickerApp:
         return settings_to_action(self._collect_settings(validate_limit=False))
 
     def _apply_action(self, action):
-        self.input_type_var.set(mode_for(action.get("input_type", "mouse")))
+        drag = profiles.drag_spec(action)
+        self.input_type_var.set(
+            mode_for(action.get("input_type", "mouse"), drag is not None)
+        )
         self.mouse_button_var.set(action.get("mouse_button", "left").title())
         self.key_var.set(next((d for d, k in keymod.KEY_MAP if k == action.get("key")), "A"))
         self.text_var.set(action.get("text", ""))
@@ -1704,6 +1872,14 @@ class AutoClickerApp:
         self.cursor_mode_var.set("pick" if action.get("use_fixed_position") else "current")
         self.x_var.set(str(action.get("fixed_x", 0)))
         self.y_var.set(str(action.get("fixed_y", 0)))
+        if drag is not None:
+            self.drag_x_var.set(str(drag[0]))
+            self.drag_y_var.set(str(drag[1]))
+            self.drag_duration_var.set(str(round(drag[2] * 1000)))
+        else:
+            self.drag_x_var.set("0")
+            self.drag_y_var.set("0")
+            self.drag_duration_var.set(str(profiles.DRAG_DEFAULT_MS))
         self.hold_mode_var.set(action.get("hold_mode", False))
         self.hold_duration_var.set(str(round(float(action.get("hold_duration_seconds", 0.05)) * 1000)))
         self.randomize_var.set(action.get("randomize_interval", False))
@@ -2323,7 +2499,10 @@ class AutoClickerApp:
             # Playback only needs the repeat rules, so a Text action still being
             # typed must not block a recording the player already holds.
             settings = self._collect_settings(
-                validate_text=False, validate_delay=False, validate_limit=False
+                validate_text=False,
+                validate_delay=False,
+                validate_limit=False,
+                validate_drag=False,
             )
         except InvalidSettings as exc:
             messagebox.showerror(APP_NAME, str(exc))
