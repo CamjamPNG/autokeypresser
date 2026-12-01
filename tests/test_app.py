@@ -2882,6 +2882,20 @@ class DragProfileTests(unittest.TestCase):
         self.assertFalse(profiles_module.action_fits_card(step))
         self.assertEqual(profiles_module.sequence_actions([step]), [step])
 
+    def test_a_travel_the_card_field_cannot_hold_is_not_a_card_step(self):
+        """A drag the card would refuse at Start must not be vouched for here."""
+        step = {
+            "input_type": "mouse",
+            "mouse_button": "left",
+            "use_fixed_position": True,
+            "fixed_x": 100,
+            "fixed_y": 200,
+            "drag": {"to_x": 400, "to_y": 200, "duration_ms": 0},
+        }
+
+        self.assertFalse(profiles_module.action_fits_card(step))
+        self.assertEqual(profiles_module.sequence_actions([step]), [step])
+
     def test_an_unreadable_drag_payload_is_the_click_it_was(self):
         for payload in (None, {}, "far", {"to_x": "a"}, {"to_y": 2, "duration_ms": 10}):
             step = {"input_type": "mouse", "drag": payload}

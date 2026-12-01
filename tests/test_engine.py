@@ -776,7 +776,8 @@ class DragTests(unittest.TestCase):
         self.assertNotEqual(xs[0], 400)
         self.assertTrue(all(call.args[1] == 200 for call in long_moves))
 
-    def test_a_stop_between_the_press_and_the_release_still_releases(self):
+    def test_a_stop_mid_drag_ends_the_travel_and_releases_once(self):
+        """A stop is interruptible; the release that pins the button is the next test."""
         engine = PressEngine(self.drag_settings(), on_status=lambda _m: None)
 
         with mock.patch("autoclicker.engine.pyautogui") as pg:
@@ -820,25 +821,34 @@ class DragTests(unittest.TestCase):
         self.assertEqual(pg.mouseUp.call_count, 1)
         self.assertEqual(statuses[-1], ("done", 1))
 
-    def test_the_stop_after_deadline_ends_a_drag_and_releases(self):
+    def test_a_deadline_inside_a_drag_lets_the_drag_finish_and_then_stops(self):
+        """A drag in flight is the action in flight: it completes, then the run ends.
+
+        Cutting the travel at the deadline would land the target in a state
+        nobody scripted, so the deadline arrives after the drag, not inside it -
+        the same allowance a hold already gets, and at most one drag late.
+        """
         settings = self.drag_settings(
-            drag={"to_x": 400, "to_y": 200, "duration_ms": 2000},
+            drag={"to_x": 400, "to_y": 200, "duration_ms": 200},
             repeat_until_stopped=True,
-            repeat_count=1,
-            stop_after_seconds=0.02,
+            stop_after_seconds=0.06,
         )
+        statuses = []
 
         with mock.patch("autoclicker.engine.pyautogui") as pg:
-            engine = PressEngine(settings, on_status=lambda _m: None)
+            engine = PressEngine(settings, on_status=statuses.append)
             engine.start()
             engine._thread.join(timeout=3)
 
         self.assertFalse(engine.running)
         self.assertEqual(engine.count, 1)
         self.assertEqual(pg.mouseUp.call_count, 1)
-        # A drag in flight is the action in flight: the deadline cuts the travel
-        # short instead of letting the full two seconds run past it.
-        self.assertLess(pg.moveTo.call_count, 100)
+        # Every slice of the travel ran and the pointer reached the end point.
+        self.assertEqual(pg.moveTo.call_count, 10)
+        self.assertEqual(pg.moveTo.call_args, mock.call(400, 200))
+        # The deadline still ended the run, one drag later than the limit.
+        self.assertIn("limit", [message for message, _ in statuses])
+        self.assertEqual(statuses[-1], ("done", 1))
 
     def test_a_plain_mouse_step_never_presses_or_releases(self):
         settings = self.drag_settings(drag={})

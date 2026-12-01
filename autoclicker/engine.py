@@ -96,7 +96,7 @@ class PressEngine:
                 for position, action in enumerate(actions):
                     if self._stop_event.is_set() or self._limit_hit(deadline):
                         break
-                    self._press_action(action, deadline)
+                    self._press_action(action)
                     self.count += 1
                     done += 1
                     self.on_status(("status", self.count))
@@ -198,7 +198,7 @@ class PressEngine:
     def _press_once(self):
         self._press_action(self.settings)
 
-    def _press_action(self, action, deadline=None):
+    def _press_action(self, action):
         if isinstance(action, PressSettings):
             value = lambda name, default=None: getattr(action, name, default)
         else:
@@ -222,8 +222,8 @@ class PressEngine:
             if drag is not None:
                 # A drag is its own gesture: it replaces the click or the hold
                 # rather than stacking on top of one, and it starts where this
-                # step says its press belongs.
-                self._drag(x, y, drag, value("mouse_button", "left"), deadline)
+                # step says its press belongs. It is never cut short - see _travel.
+                self._drag(x, y, drag, value("mouse_button", "left"))
                 return
             if hold:
                 pyautogui.moveTo(x, y)
@@ -256,28 +256,36 @@ class PressEngine:
                 else:
                     pyautogui.press(key)
 
-    def _drag(self, start_x, start_y, spec, button, deadline):
+    def _drag(self, start_x, start_y, spec, button):
         """Press at the start point, travel to the end, and always release.
 
         The release sits in a finally so no path can leave the button down: a
-        stop, the deadline, or an exception thrown by the motion all pass through
-        it. The release is unconditional on purpose - one press that failed
-        halfway still gets its release, and releasing a button that is not down
-        does nothing, while a button left down owns the whole desktop.
+        stop, or an exception thrown by the motion, pass through it. The release
+        is unconditional on purpose - one press that failed halfway still gets its
+        release, and releasing a button that is not down does nothing, while a
+        button left down owns the whole desktop.
         """
         to_x, to_y, seconds = spec
         try:
             pyautogui.mouseDown(int(start_x), int(start_y), button=button)
-            self._travel(int(start_x), int(start_y), to_x, to_y, seconds, deadline)
+            self._travel(int(start_x), int(start_y), to_x, to_y, seconds)
         finally:
             pyautogui.mouseUp(button=button)
 
-    def _travel(self, start_x, start_y, to_x, to_y, seconds, deadline):
+    def _travel(self, start_x, start_y, to_x, to_y, seconds):
         """Move from the start to the end over seconds, a slice at a time.
 
-        Sliced rather than handed to pyautogui's own duration so a stop or the
-        deadline lands between two moves and the release that follows is prompt
-        instead of waiting out the rest of a long travel.
+        Sliced rather than handed to pyautogui's own duration so a stop lands
+        between two moves and the release that follows is prompt instead of
+        waiting out the rest of a long travel.
+
+        The stop-after deadline deliberately does not interrupt this, the way it
+        does not interrupt a hold: half a drag puts the target in a state nobody
+        scripted - a slider snapped back, a file dropped on the wrong folder - and
+        a drag replayed in less time is not the same gesture through an interface
+        that reacts to the pointer passing over it. So the deadline ends the run
+        after this drag instead of inside it, and a run may last one drag longer
+        than its limit.
         """
         if seconds <= 0 or (start_x, start_y) == (to_x, to_y):
             pyautogui.moveTo(to_x, to_y)
@@ -285,8 +293,6 @@ class PressEngine:
         slices = max(1, int(round(seconds / _DRAG_SLICE_SECONDS)))
         slice_seconds = seconds / slices
         for step in range(1, slices + 1):
-            if deadline is not None and self._limit_hit(deadline):
-                return
             if self._stop_event.wait(slice_seconds):
                 return
             pyautogui.moveTo(

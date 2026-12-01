@@ -161,7 +161,9 @@ def action_fits_card(action):
     return (
         bool(action.get("use_fixed_position"))
         and action.get("mouse_button", "left") in ("left", "right", "middle")
-        and 0 <= float(stored) <= DRAG_MAX_MS
+        # The card's own field, not drag_spec's clamp: a travel it cannot hold is
+        # a step it cannot run, and saying otherwise lets it fail at Start.
+        and 1 <= round(float(stored)) <= DRAG_MAX_MS
     )
 
 

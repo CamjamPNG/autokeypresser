@@ -18,8 +18,10 @@ published GitHub release notes and the repository history.
   steps over that time, and releases. The release is guaranteed: it sits in a `finally`
   around the press and the travel, so Stop or F12 mid-drag, a failed move, the
   stop-after deadline, or the end of the run all release the button before the run
-  ends. A drag in flight counts as the action in flight for the deadline, and its
-  travel is cut short there instead of running past it. A drag step is stored as an
+  ends. A drag in flight counts as the action in flight for the stop-after deadline
+  the same way a hold does: it finishes at the pace it was given and the deadline
+  ends the run afterwards, so a run may last up to one drag longer than its limit
+  instead of a slider snapping back mid-travel. A drag step is stored as an
   optional `"drag"` key on the action (`to_x`, `to_y`, `duration_ms`), so every profile
   written before this change loads and runs exactly as it did, and an older build
   reading a newer `profiles.json` ignores the key and performs the click it always did.
