@@ -1855,8 +1855,8 @@ class ConvertedSingleStepLoadTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_app_reports_the_version_the_updater_checks(self):
-        self.assertEqual(updater.CURRENT_VERSION, "2.0.10")
-        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.10")
+        self.assertEqual(updater.CURRENT_VERSION, "2.0.11")
+        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.11")
 
 
 class UpdaterTests(unittest.TestCase):

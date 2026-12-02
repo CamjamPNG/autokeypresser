@@ -617,34 +617,90 @@ class StopAfterReviewFixTests(unittest.TestCase):
         self.assertEqual(statuses[-1], ("done", engine.count))
 
 
-class CoarseMonotonicClock:
-    """Windows' monotonic clock in CPython 3.12: GetTickCount64, 15.625 ms a tick.
+class FakeTickClock:
+    """A monotonic clock that only the engine's own waits move.
 
-    The clock reports the tick that has finished, so a read taken just after the
-    deadline can still name the previous one. Everything else is passed through to the
-    real time module, so the wait and the thread stay real.
+    There is no real time here: ``raw`` starts at a fixed point, moves only when the
+    engine waits, and a read reports it floored to the clock's tick and behind ``lag``.
+    That is the shape of the clock the deadline has to survive - Windows' CPython 3.12
+    monotonic clock is GetTickCount64, one tick per 15.625 ms, and a read names the tick
+    that has finished. What each read loses is chosen by the case rather than left to
+    where a real thread lands inside a tick, so every run takes the same path and the
+    harness can reach a deficit larger than one tick, which the recorded Windows failure
+    needed.
     """
 
-    def __init__(self, resolution):
+    def __init__(self, resolution, phase=0.0, lag=0.0, start=1000.0):
         self.resolution = resolution
-        self.origin = time.monotonic()
+        self.origin = start + phase
+        self.raw = self.origin
+        self.lag = lag
+        self.reads = []
+        self.waits = []
 
     def __getattr__(self, name):
         return getattr(time, name)
 
-    def monotonic(self):
-        return self.origin + math.floor(
-            (time.monotonic() - self.origin) / self.resolution
+    def peek(self):
+        return math.floor(
+            (self.raw - self.lag) / self.resolution
         ) * self.resolution
+
+    def monotonic(self):
+        value = self.peek()
+        self.reads.append(value)
+        return value
 
     def get_clock_info(self, name):
         info = time.get_clock_info(name)
         return types.SimpleNamespace(
-            implementation=info.implementation,
+            implementation="fake",
             monotonic=info.monotonic,
             adjustable=info.adjustable,
             resolution=self.resolution,
         )
+
+    def stop_event(self, early=0.0):
+        return FakeStopEvent(self, early)
+
+    @property
+    def advanced(self):
+        return self.raw - self.origin
+
+
+class FakeStopEvent:
+    """threading.Event's wait, spent on the fake clock instead of in a real sleep.
+
+    ``early`` is how much sooner than asked a wait comes back. A coarse wait can return
+    before its timeout, and without that skew the fake can never put the clock more than
+    one tick behind the deadline.
+    """
+
+    def __init__(self, clock, early=0.0):
+        self.clock = clock
+        self.early = early
+        self._set = False
+
+    def wait(self, timeout=None):
+        if self._set:
+            return True
+        if timeout:
+            # A wait comes back its skew early, but never before it starts: a pause
+            # shorter than the skew still spends its own time, so a run always moves
+            # and a broken engine fails fast instead of livelocking the harness.
+            spent = timeout - self.early if timeout > self.early else timeout
+            self.clock.raw += spent
+            self.clock.waits.append((timeout, spent, self.clock.peek()))
+        return False
+
+    def is_set(self):
+        return self._set
+
+    def set(self):
+        self._set = True
+
+    def clear(self):
+        self._set = False
 
 
 class DeadlineSlackTests(unittest.TestCase):
@@ -653,12 +709,16 @@ class DeadlineSlackTests(unittest.TestCase):
     # The timer increment windows-latest reports for GetTickCount64.
     WINDOWS_TICK_SECONDS = 0.015625
 
-    def run_with_coarse_clock(self, resolution):
+    # A deadline of a whole number of ticks, so a wait that comes back a tick early puts
+    # the clock exactly one tick behind it instead of a tick and a fraction.
+    TICK_ALIGNED_LIMIT_SECONDS = 25 * WINDOWS_TICK_SECONDS
+
+    def run_with_fake_clock(self, limit_seconds, phase=0.0, lag=0.0, early=0.0):
         settings = make_engine(
             input_type="keyboard",
             interval_seconds=0,
             repeat_until_stopped=True,
-            stop_after_seconds=0.4,
+            stop_after_seconds=limit_seconds,
         )
         settings.actions = [
             {"input_type": "keyboard", "key": "a", "delay_ms": 5000},
@@ -666,29 +726,73 @@ class DeadlineSlackTests(unittest.TestCase):
         ]
         pressed = []
         statuses = []
+        clock = FakeTickClock(self.WINDOWS_TICK_SECONDS, phase=phase, lag=lag)
         with mock.patch(
             "autoclicker.engine.pyautogui.press",
             side_effect=lambda key: pressed.append(key),
-        ), mock.patch.object(
-            engine_module, "time", CoarseMonotonicClock(resolution)
-        ):
+        ), mock.patch.object(engine_module, "time", clock):
             engine = PressEngine(settings, on_status=statuses.append)
+            engine._stop_event = clock.stop_event(early)
             engine.start()
             engine._thread.join(timeout=3)
 
         self.assertFalse(engine.running)
-        return engine, statuses, pressed
+        return engine, statuses, pressed, clock
 
-    def test_a_coarse_clock_does_not_fire_another_action_past_the_deadline(self):
-        engine, statuses, pressed = self.run_with_coarse_clock(
-            self.WINDOWS_TICK_SECONDS
-        )
+    def shortfall_before_the_check(self, clock, limit_seconds):
+        """How far short of the deadline the clock still read after the clamped pause.
 
-        # The pause ends inside the last tick before the deadline, which the check used
-        # to read as "not yet": the run pressed b as well and reported 2.
+        The first read is where the deadline was taken from and the first wait is the
+        clamped pause, so this is the margin the check after it had to work with.
+        """
+        deadline = clock.reads[0] + limit_seconds
+        return deadline - clock.waits[0][2]
+
+    def assert_the_run_stopped_at_the_deadline(self, engine, statuses, pressed, clock, limit):
+        # The clamp: the fake clock only moves when the engine waits, so its total advance
+        # is what the run sat through. Without the clamp the 5 s step delay is waited out.
+        self.assertLessEqual(clock.advanced, limit + 1e-9)
         self.assertEqual(pressed, ["a"])
         self.assertEqual(engine.count, 1)
         self.assertEqual(statuses[-1], ("done", 1))
+
+    def test_a_coarse_clock_does_not_fire_another_action_past_the_deadline(self):
+        tick = self.WINDOWS_TICK_SECONDS
+        cases = [
+            # label, limit, wait skew, shortfall after the pause
+            ("a fraction of a tick", 0.4, 0.0, 0.6 * tick),
+            ("exactly one tick", self.TICK_ALIGNED_LIMIT_SECONDS, tick, tick),
+            ("more than one tick", 0.4, tick, 1.6 * tick),
+            (
+                "just under two ticks",
+                self.TICK_ALIGNED_LIMIT_SECONDS - 0.01 * tick,
+                tick,
+                1.99 * tick,
+            ),
+        ]
+        for label, limit, early, shortfall in cases:
+            with self.subTest(case=label):
+                engine, statuses, pressed, clock = self.run_with_fake_clock(
+                    limit, early=early
+                )
+                self.assertAlmostEqual(
+                    self.shortfall_before_the_check(clock, limit), shortfall, places=9
+                )
+                self.assert_the_run_stopped_at_the_deadline(
+                    engine, statuses, pressed, clock, limit
+                )
+
+    def test_the_deadline_holds_wherever_the_run_starts_inside_a_tick(self):
+        tick = self.WINDOWS_TICK_SECONDS
+        for phase in (0.0, 0.025, 0.027625, 0.030625):
+            for lag in (0.0, 0.005):
+                with self.subTest(phase=phase, lag=lag):
+                    engine, statuses, pressed, clock = self.run_with_fake_clock(
+                        0.4, phase=phase, lag=lag, early=tick
+                    )
+                    self.assert_the_run_stopped_at_the_deadline(
+                        engine, statuses, pressed, clock, 0.4
+                    )
 
 
 class DragTests(unittest.TestCase):
