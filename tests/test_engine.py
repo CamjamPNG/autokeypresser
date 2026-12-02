@@ -763,6 +763,12 @@ class DeadlineSlackTests(unittest.TestCase):
             ("a fraction of a tick", 0.4, 0.0, 0.6 * tick),
             ("exactly one tick", self.TICK_ALIGNED_LIMIT_SECONDS, tick, tick),
             ("more than one tick", 0.4, tick, 1.6 * tick),
+            (
+                "just under two ticks",
+                self.TICK_ALIGNED_LIMIT_SECONDS - 0.01 * tick,
+                tick,
+                1.99 * tick,
+            ),
         ]
         for label, limit, early, shortfall in cases:
             with self.subTest(case=label):

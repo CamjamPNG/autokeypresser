@@ -142,8 +142,7 @@ class PressEngine:
         self._captured_limit = seconds
         # A coarse read can land up to a tick behind real time both where the deadline is
         # taken and where it is checked, so the slack is two ticks of the clock rather
-        # than one; on Windows that means a run may stop up to ~31 ms early, which is
-        # invisible at limits set in whole minutes.
+        # than one: ~31 ms on Windows, which a whole-minute limit never notices.
         self._deadline_slack = max(
             _MIN_DEADLINE_SLACK_SECONDS, 2 * time.get_clock_info("monotonic").resolution
         )
