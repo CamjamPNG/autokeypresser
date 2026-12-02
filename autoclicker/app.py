@@ -13,7 +13,7 @@ from . import macro, preflight, profiles, themes
 from .profiles import load_profiles, save_profiles
 from . import updater
 
-APP_NAME = "AutoKeyPresser 2.0.10"
+APP_NAME = "AutoKeyPresser 2.0.11"
 
 # The action card labels map onto the engine's input_type values. Drag is a mouse
 # action carrying a `"drag"` payload, so it reaches the engine as one.
@@ -1148,7 +1148,7 @@ class AutoClickerApp:
         ttk.Label(footer, textvariable=self.status_var, style="Muted.TLabel").grid(
             row=0, column=1, sticky="w"
         )
-        ttk.Label(footer, text="v2.0.10  •  local by design", style="Quiet.TLabel").grid(
+        ttk.Label(footer, text="v2.0.11  •  local by design", style="Quiet.TLabel").grid(
             row=0, column=2, sticky="e"
         )
 

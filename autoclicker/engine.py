@@ -140,22 +140,23 @@ class PressEngine:
         if not math.isfinite(seconds) or seconds <= 0:
             return None
         self._captured_limit = seconds
-        # The slack for the deadline comparisons is the resolution of the clock they
-        # read: measured from the platform, not assumed.
+        # A coarse read can land up to a tick behind real time both where the deadline is
+        # taken and where it is checked, so the slack is two ticks of the clock rather
+        # than one; on Windows that means a run may stop up to ~31 ms early, which is
+        # invisible at limits set in whole minutes.
         self._deadline_slack = max(
-            _MIN_DEADLINE_SLACK_SECONDS, time.get_clock_info("monotonic").resolution
+            _MIN_DEADLINE_SLACK_SECONDS, 2 * time.get_clock_info("monotonic").resolution
         )
         return time.monotonic() + seconds
 
     def _limit_hit(self, deadline):
         """True once the deadline has passed, remembering that the limit ended it.
 
-        The comparison allows one tick of the clock it reads. A clock coarser than the
+        The comparison allows two ticks of the clock it reads. A clock coarser than the
         deadline check assumed - Windows' CPython 3.12 monotonic clock is
         GetTickCount64 at 15.625 ms - reports the previous tick for a moment after the
-        pause clamped to the deadline ends, and without that slack the run read "not
-        reached" and sent the next action of the cycle as well. An action passes the
-        deadline only when the platform's clock or wait error is coarser than the tick.
+        pause clamped to the deadline ends, and one tick of slack sat exactly on that
+        boundary: the run still read "not reached" and sent the next action of the cycle.
         """
         if deadline is None or time.monotonic() < deadline - self._deadline_slack:
             return False

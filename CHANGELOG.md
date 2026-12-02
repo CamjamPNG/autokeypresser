@@ -116,6 +116,12 @@ published GitHub release notes and the repository history.
   clamped to the deadline could still report the previous tick and start another step.
   The deadline now allows one tick of the clock it reads, taken from the platform's own
   reported resolution rather than assumed.
+- A "Stop after" run could still miss that deadline by one action on Windows, because one
+  tick of slack sat exactly on the boundary: the coarse clock can report up to a tick
+  behind real time both where the deadline is taken and where it is checked. The check now
+  allows two ticks of the resolution it measures from the platform. On that clock a run may
+  therefore stop up to about 31 ms early, which is invisible at limits set in whole
+  minutes.
 
 ## [2.0] - 2026-09-16
 
