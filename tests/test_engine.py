@@ -617,34 +617,72 @@ class StopAfterReviewFixTests(unittest.TestCase):
         self.assertEqual(statuses[-1], ("done", engine.count))
 
 
-class CoarseMonotonicClock:
-    """Windows' monotonic clock in CPython 3.12: GetTickCount64, 15.625 ms a tick.
+class FakeTickClock:
+    """A monotonic clock that only the engine's own waits move, and that reads coarse.
 
-    The clock reports the tick that has finished, so a read taken just after the
-    deadline can still name the previous one. Everything else is passed through to the
-    real time module, so the wait and the thread stay real.
+    Windows' CPython 3.12 monotonic clock is GetTickCount64: one tick per 15.625 ms,
+    and a read names the tick that has finished rather than the one the code is in.
+    The Windows failure was that read meeting a real wait - the pause clamped to the
+    deadline ended, the clock still reported the previous tick, the deadline looked
+    unreached, and the next action fired.
+
+    Quantizing the real clock, what this test used to do, hits that state only when
+    the presser thread and the real clock interleave inside the unlucky part of a
+    tick: about half the runs on Windows, almost never on Linux. So there is no real
+    time here at all. ``raw`` starts on a tick boundary and moves only when the
+    engine waits, by exactly the timeout it asked for, so every run takes the same
+    path through the same ticks; ``monotonic()`` reports ``raw`` floored to the tick,
+    which is the coarse read the deadline checks see.
     """
 
-    def __init__(self, resolution):
+    def __init__(self, resolution, start=1000.0):
         self.resolution = resolution
-        self.origin = time.monotonic()
+        self.raw = start
+        self.origin = start
 
     def __getattr__(self, name):
         return getattr(time, name)
 
     def monotonic(self):
         return self.origin + math.floor(
-            (time.monotonic() - self.origin) / self.resolution
+            (self.raw - self.origin) / self.resolution
         ) * self.resolution
 
     def get_clock_info(self, name):
         info = time.get_clock_info(name)
         return types.SimpleNamespace(
-            implementation=info.implementation,
+            implementation="fake",
             monotonic=info.monotonic,
             adjustable=info.adjustable,
             resolution=self.resolution,
         )
+
+    def stop_event(self):
+        return FakeStopEvent(self)
+
+
+class FakeStopEvent:
+    """threading.Event's wait, spent by moving the fake clock instead of sleeping."""
+
+    def __init__(self, clock):
+        self.clock = clock
+        self._set = False
+
+    def wait(self, timeout=None):
+        if self._set:
+            return True
+        if timeout:
+            self.clock.raw += timeout
+        return False
+
+    def is_set(self):
+        return self._set
+
+    def set(self):
+        self._set = True
+
+    def clear(self):
+        self._set = False
 
 
 class DeadlineSlackTests(unittest.TestCase):
@@ -653,7 +691,7 @@ class DeadlineSlackTests(unittest.TestCase):
     # The timer increment windows-latest reports for GetTickCount64.
     WINDOWS_TICK_SECONDS = 0.015625
 
-    def run_with_coarse_clock(self, resolution):
+    def run_with_fake_clock(self, resolution):
         settings = make_engine(
             input_type="keyboard",
             interval_seconds=0,
@@ -666,13 +704,13 @@ class DeadlineSlackTests(unittest.TestCase):
         ]
         pressed = []
         statuses = []
+        clock = FakeTickClock(resolution)
         with mock.patch(
             "autoclicker.engine.pyautogui.press",
             side_effect=lambda key: pressed.append(key),
-        ), mock.patch.object(
-            engine_module, "time", CoarseMonotonicClock(resolution)
-        ):
+        ), mock.patch.object(engine_module, "time", clock):
             engine = PressEngine(settings, on_status=statuses.append)
+            engine._stop_event = clock.stop_event()
             engine.start()
             engine._thread.join(timeout=3)
 
@@ -680,12 +718,14 @@ class DeadlineSlackTests(unittest.TestCase):
         return engine, statuses, pressed
 
     def test_a_coarse_clock_does_not_fire_another_action_past_the_deadline(self):
-        engine, statuses, pressed = self.run_with_coarse_clock(
+        engine, statuses, pressed = self.run_with_fake_clock(
             self.WINDOWS_TICK_SECONDS
         )
 
-        # The pause ends inside the last tick before the deadline, which the check used
-        # to read as "not yet": the run pressed b as well and reported 2.
+        # The 0.4 s pause is clamped to the deadline and spends it exactly, so the run
+        # is at the deadline with the clock still naming the previous tick. A check
+        # with no slack, or only the 1 ms floor, reads that as "not yet": the run
+        # pressed b as well and reported 2.
         self.assertEqual(pressed, ["a"])
         self.assertEqual(engine.count, 1)
         self.assertEqual(statuses[-1], ("done", 1))
