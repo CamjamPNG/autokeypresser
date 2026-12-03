@@ -215,7 +215,27 @@ class StepProgressTests(unittest.TestCase):
         return engine, statuses
 
     def positions(self, statuses):
-        """The (count, index, total) each status message carried, in order."""
+        """The (count, index, total) each action landed with, one per action.
+
+        A step posts twice, once as it starts with the count that has landed
+        and once as its own action lands, so the message that moves the count
+        is the one that names what that position became.
+        """
+        landed = []
+        previous = None
+        for message in statuses:
+            if message[0] != "status":
+                continue
+            entry = (message[1], message[2], message[3])
+            if previous is None or entry[0] == previous:
+                previous = entry[0]
+                continue
+            landed.append(entry)
+            previous = entry[0]
+        return landed
+
+    def raw(self, statuses):
+        """Every status message's payload, in order, both emits per action."""
         return [
             (message[1], message[2], message[3])
             for message in statuses
@@ -236,6 +256,19 @@ class StepProgressTests(unittest.TestCase):
 
         self.assertEqual(
             self.positions(statuses), [(1, 1, 3), (2, 2, 3), (3, 3, 3)]
+        )
+        # Each step posts as it starts and again as it lands: the index moves
+        # before the press, the count catches up after it.
+        self.assertEqual(
+            self.raw(statuses),
+            [
+                (0, 1, 3),
+                (1, 1, 3),
+                (1, 2, 3),
+                (2, 2, 3),
+                (2, 3, 3),
+                (3, 3, 3),
+            ],
         )
 
     def test_a_single_action_run_reports_step_one_of_one(self):
@@ -306,6 +339,41 @@ class StepProgressTests(unittest.TestCase):
         )
 
         self.assertEqual(self.positions(statuses), [(1, 1, 2), (2, 2, 2)])
+
+    def test_a_step_hanging_inside_the_press_already_reads_its_own_index(self):
+        settings = make_engine(
+            repeat_until_stopped=False,
+            repeat_count=1,
+            interval_seconds=0,
+            actions=[
+                {"input_type": "keyboard", "key": "a", "modifiers": [], "click_type": "single"},
+                {"input_type": "keyboard", "key": "b", "modifiers": [], "click_type": "single"},
+            ],
+        )
+        hanging = threading.Event()
+        release = threading.Event()
+
+        def press(key):
+            if key == "b":
+                hanging.set()
+                release.wait(3)
+
+        statuses = []
+        with mock.patch("autoclicker.engine.pyautogui") as pg:
+            pg.position.return_value = (0, 0)
+            pg.press.side_effect = press
+            engine = PressEngine(settings, on_status=statuses.append)
+            engine.start()
+            try:
+                self.assertTrue(hanging.wait(3))
+                # The stall is the case the line exists for: step 2 has said so
+                # before it blocks, not after it lands.
+                self.assertEqual(statuses[-1], ("status", 1, 2, 2))
+            finally:
+                release.set()
+                engine._thread.join(timeout=3)
+
+        self.assertFalse(engine.running)
 
     def test_the_final_done_message_keeps_its_existing_shape(self):
         engine, statuses = self.run_engine(

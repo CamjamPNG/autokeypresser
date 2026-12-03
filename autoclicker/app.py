@@ -8,7 +8,7 @@ import webbrowser
 
 from . import keys as keymod
 from .config import load_config, save_config
-from .engine import PressEngine, PressSettings
+from .engine import PressEngine, PressSettings, run_actions
 from . import macro, preflight, profiles, themes
 from .profiles import load_profiles, save_profiles
 from . import updater
@@ -159,8 +159,8 @@ def run_progress(index, total):
 
     A single action is 1 of 1, which names no position worth reading, and a
     total of zero is no sequence at all, so neither reaches the line. An index
-    outside the run's own range is clamped to it, so the line never reads
-    "Step 0 of 0" or "Step 6 of 5" at the edges of a pass.
+    outside the run's own range is clamped to it, so a stale message cannot
+    read "Step 6 of 5" at the moment a pass wraps.
     """
     if total <= 1:
         return ""
@@ -1938,9 +1938,9 @@ class AutoClickerApp:
             self.status_var.set("Starting in %d s" % delay)
         else:
             # The first step is the one the sequence is on before any action
-            # lands, so the line names it instead of waiting for a message.
-            actions = self.settings.actions or [self.settings]
-            self.status_var.set(running_status(0, 1, len(actions)))
+            # lands, so the line names it instead of waiting for a message. The
+            # list is the engine's own, so the two totals cannot drift apart.
+            self.status_var.set(running_status(0, 1, len(run_actions(self.settings))))
 
     def _stop(self):
         if self.engine:

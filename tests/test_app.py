@@ -2509,6 +2509,19 @@ class RunProgressStatusTests(HotkeyAppTestCase):
 
         self.assertEqual(self.app.status_var.get(), "Running · Step 3 of 3 · 2 actions")
 
+    def test_the_step_moves_before_the_count_when_a_drag_is_in_flight(self):
+        self.start_sequence()
+
+        # The pre-press emit names the step that is blocking, with the count
+        # that has landed so far, so a drag reads as step 2 for its whole travel.
+        self.app.queue.put(("status", 1, 2, 3))
+        self.app._poll_queue()
+        self.assertEqual(self.app.status_var.get(), "Running · Step 2 of 3 · 1 actions")
+
+        self.app.queue.put(("status", 2, 2, 3))
+        self.app._poll_queue()
+        self.assertEqual(self.app.status_var.get(), "Running · Step 2 of 3 · 2 actions")
+
     def test_the_line_returns_to_step_one_when_the_next_cycle_starts(self):
         self.start_sequence()
 
