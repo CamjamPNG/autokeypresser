@@ -40,7 +40,7 @@ class PressEngineTests(unittest.TestCase):
         self.assertFalse(engine.running)
         self.assertEqual(engine.count, 3)
         self.assertEqual(click.call_count, 3)
-        self.assertTrue(any(msg == "done" for msg, _ in statuses))
+        self.assertTrue(any(message[0] == "done" for message in statuses))
 
     def test_stop_halts_infinite_loop(self):
         settings = make_engine(repeat_until_stopped=True, interval_seconds=0.01)
@@ -52,7 +52,7 @@ class PressEngineTests(unittest.TestCase):
             engine._thread.join(timeout=2)
         self.assertFalse(engine.running)
         self.assertGreater(engine.count, 0)
-        self.assertTrue(any(msg == "done" for msg, _ in statuses))
+        self.assertTrue(any(message[0] == "done" for message in statuses))
 
     def test_keyboard_single_press(self):
         settings = make_engine(
@@ -201,6 +201,132 @@ class PressEngineTests(unittest.TestCase):
         up.assert_called_once_with("a")
 
 
+class StepProgressTests(unittest.TestCase):
+    """Every action says which step of the pass it is, and done keeps its shape."""
+
+    def run_engine(self, **overrides):
+        settings = make_engine(**overrides)
+        statuses = []
+        with mock.patch("autoclicker.engine.pyautogui") as pg:
+            pg.position.return_value = (0, 0)
+            engine = PressEngine(settings, on_status=statuses.append)
+            engine.start()
+            engine._thread.join(timeout=3)
+        return engine, statuses
+
+    def positions(self, statuses):
+        """The (count, index, total) each status message carried, in order."""
+        return [
+            (message[1], message[2], message[3])
+            for message in statuses
+            if message[0] == "status"
+        ]
+
+    def test_a_multi_action_run_reports_the_step_and_the_total(self):
+        _, statuses = self.run_engine(
+            repeat_until_stopped=False,
+            repeat_count=1,
+            interval_seconds=0,
+            actions=[
+                {"input_type": "keyboard", "key": "a", "modifiers": [], "click_type": "single"},
+                {"input_type": "keyboard", "key": "b", "modifiers": [], "click_type": "single"},
+                {"input_type": "keyboard", "key": "c", "modifiers": [], "click_type": "single"},
+            ],
+        )
+
+        self.assertEqual(
+            self.positions(statuses), [(1, 1, 3), (2, 2, 3), (3, 3, 3)]
+        )
+
+    def test_a_single_action_run_reports_step_one_of_one(self):
+        _, statuses = self.run_engine(
+            repeat_until_stopped=False, repeat_count=1, interval_seconds=0
+        )
+
+        self.assertEqual(self.positions(statuses), [(1, 1, 1)])
+
+    def test_a_single_queued_step_is_also_step_one_of_one(self):
+        # A card run of one action is the fallback step, not a queued list, and
+        # a one-step profile whose delay keeps it queued must read the same way.
+        _, statuses = self.run_engine(
+            repeat_until_stopped=False,
+            repeat_count=1,
+            interval_seconds=0,
+            actions=[{"input_type": "keyboard", "key": "a", "delay_ms": 0}],
+        )
+
+        self.assertEqual(self.positions(statuses), [(1, 1, 1)])
+
+    def test_the_index_returns_to_one_on_the_next_cycle(self):
+        _, statuses = self.run_engine(
+            repeat_until_stopped=False,
+            repeat_count=2,
+            interval_seconds=0,
+            actions=[
+                {"input_type": "keyboard", "key": "a", "modifiers": [], "click_type": "single"},
+                {"input_type": "keyboard", "key": "b", "modifiers": [], "click_type": "single"},
+            ],
+        )
+
+        self.assertEqual(
+            self.positions(statuses), [(1, 1, 2), (2, 2, 2), (3, 1, 2), (4, 2, 2)]
+        )
+
+    def test_a_step_delay_does_not_advance_the_index_on_its_own(self):
+        _, statuses = self.run_engine(
+            repeat_until_stopped=False,
+            repeat_count=1,
+            interval_seconds=0,
+            actions=[
+                {"input_type": "keyboard", "key": "a", "delay_ms": 60},
+                {"input_type": "keyboard", "key": "b"},
+            ],
+        )
+
+        # The pause after a step sends nothing, so the two actions are the only
+        # two positions and the index cannot run ahead of them.
+        self.assertEqual(self.positions(statuses), [(1, 1, 2), (2, 2, 2)])
+        self.assertEqual(len(self.positions(statuses)), 2)
+
+    def test_a_drag_step_counts_as_one_step(self):
+        _, statuses = self.run_engine(
+            repeat_until_stopped=False,
+            repeat_count=1,
+            interval_seconds=0,
+            actions=[
+                {
+                    "input_type": "mouse",
+                    "use_fixed_position": True,
+                    "fixed_x": 10,
+                    "fixed_y": 20,
+                    "drag": {"to_x": 40, "to_y": 20, "duration_ms": 20},
+                },
+                {"input_type": "keyboard", "key": "b", "modifiers": [], "click_type": "single"},
+            ],
+        )
+
+        self.assertEqual(self.positions(statuses), [(1, 1, 2), (2, 2, 2)])
+
+    def test_the_final_done_message_keeps_its_existing_shape(self):
+        engine, statuses = self.run_engine(
+            repeat_until_stopped=False,
+            repeat_count=1,
+            interval_seconds=0,
+            actions=[
+                {"input_type": "keyboard", "key": "a", "modifiers": [], "click_type": "single"},
+                {"input_type": "keyboard", "key": "b", "modifiers": [], "click_type": "single"},
+            ],
+        )
+
+        self.assertEqual(statuses[-1], ("done", engine.count))
+        # The count-only done is what the count-mode tests, the limit message,
+        # and the re-queue path read, so only the status messages grew.
+        self.assertEqual(len(statuses[-1]), 2)
+        self.assertTrue(
+            all(len(message) == 4 for message in statuses if message[0] == "status")
+        )
+
+
 class StartDelayTests(unittest.TestCase):
     def test_no_input_is_sent_before_the_delay_elapses(self):
         settings = make_engine(
@@ -282,7 +408,7 @@ class StartDelayTests(unittest.TestCase):
             engine._thread.join(timeout=2)
 
         self.assertEqual(click.call_count, 1)
-        self.assertFalse(any(msg == "countdown" for msg, _ in statuses))
+        self.assertFalse(any(message[0] == "countdown" for message in statuses))
 
 
 class PerStepDelayTests(unittest.TestCase):
@@ -437,7 +563,7 @@ class StopAfterTests(unittest.TestCase):
         return engine, statuses, elapsed
 
     def limit_messages(self, statuses):
-        return [value for msg, value in statuses if msg == "limit"]
+        return [message[1] for message in statuses if message[0] == "limit"]
 
     def test_the_run_ends_at_the_deadline_and_still_reports_done(self):
         engine, statuses, elapsed = self.run_engine(
@@ -613,7 +739,7 @@ class StopAfterReviewFixTests(unittest.TestCase):
 
         self.assertGreaterEqual(elapsed, 0.95)
         self.assertLess(elapsed, 2.0)
-        self.assertEqual([value for msg, value in statuses if msg == "limit"], [1])
+        self.assertEqual([message[1] for message in statuses if message[0] == "limit"], [1])
         self.assertEqual(statuses[-1], ("done", engine.count))
 
 
@@ -951,7 +1077,7 @@ class DragTests(unittest.TestCase):
         self.assertEqual(pg.moveTo.call_count, 10)
         self.assertEqual(pg.moveTo.call_args, mock.call(400, 200))
         # The deadline still ended the run, one drag later than the limit.
-        self.assertIn("limit", [message for message, _ in statuses])
+        self.assertIn("limit", [message[0] for message in statuses])
         self.assertEqual(statuses[-1], ("done", 1))
 
     def test_a_plain_mouse_step_never_presses_or_releases(self):

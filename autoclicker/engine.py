@@ -89,6 +89,11 @@ class PressEngine:
             done = 0
             cycles = 0
             actions = self.settings.actions or [self.settings]
+            # The run counts its steps within one pass, so the index it reports
+            # is the position in the list the loop walks and it returns to 1
+            # when the next pass begins. A pause after a step, the step's own
+            # delay included, sends no message of its own and so cannot move it.
+            total = len(actions)
             while not self._stop_event.is_set():
                 if self._limit_hit(deadline):
                     break
@@ -99,7 +104,7 @@ class PressEngine:
                     self._press_action(action)
                     self.count += 1
                     done += 1
-                    self.on_status(("status", self.count))
+                    self.on_status(("status", self.count, position + 1, total))
                     if last_cycle and position == len(actions) - 1:
                         # Nothing follows the final press, so waiting here would
                         # hold the run at "Running" for a pause that never ends.

@@ -13,7 +13,7 @@ from . import macro, preflight, profiles, themes
 from .profiles import load_profiles, save_profiles
 from . import updater
 
-APP_NAME = "AutoKeyPresser 2.0.11"
+APP_NAME = "AutoKeyPresser 2.0.12"
 
 # The action card labels map onto the engine's input_type values. Drag is a mouse
 # action carrying a `"drag"` payload, so it reaches the engine as one.
@@ -152,6 +152,28 @@ def describe_duration(seconds):
     if minutes == int(minutes):
         return "%d min" % minutes
     return "%.1f min" % minutes
+
+
+def run_progress(index, total):
+    """The "Step 2 of 5" clause for a running sequence, or "" when there is none.
+
+    A single action is 1 of 1, which names no position worth reading, and a
+    total of zero is no sequence at all, so neither reaches the line. An index
+    outside the run's own range is clamped to it, so the line never reads
+    "Step 0 of 0" or "Step 6 of 5" at the edges of a pass.
+    """
+    if total <= 1:
+        return ""
+    index = min(max(index, 1), total)
+    return "Step %d of %d" % (index, total)
+
+
+def running_status(count, index, total):
+    """The status line for one action of a run, with its place in the sequence."""
+    progress = run_progress(index, total)
+    if progress:
+        return "Running · %s · %d actions" % (progress, count)
+    return "Running · %d actions" % count
 
 
 def settings_to_action(settings):
@@ -1148,7 +1170,7 @@ class AutoClickerApp:
         ttk.Label(footer, textvariable=self.status_var, style="Muted.TLabel").grid(
             row=0, column=1, sticky="w"
         )
-        ttk.Label(footer, text="v2.0.11  •  local by design", style="Quiet.TLabel").grid(
+        ttk.Label(footer, text="v2.0.12  •  local by design", style="Quiet.TLabel").grid(
             row=0, column=2, sticky="e"
         )
 
@@ -1915,7 +1937,10 @@ class AutoClickerApp:
             self.countdown_var.set("%d s left · Stop or F12 cancels" % delay)
             self.status_var.set("Starting in %d s" % delay)
         else:
-            self.status_var.set("Running · 0 actions")
+            # The first step is the one the sequence is on before any action
+            # lands, so the line names it instead of waiting for a message.
+            actions = self.settings.actions or [self.settings]
+            self.status_var.set(running_status(0, 1, len(actions)))
 
     def _stop(self):
         if self.engine:
@@ -1935,9 +1960,13 @@ class AutoClickerApp:
     def _poll_queue(self):
         try:
             while True:
-                msg, value = self.queue.get_nowait()
+                message = self.queue.get_nowait()
+                msg, value = message[0], message[1]
                 if msg == "status":
-                    self.status_var.set("Running · %d actions" % value)
+                    # An action message carries its place in the pass as
+                    # (count, index, total); the index is the step it just ran,
+                    # so the line names where a stalled sequence stopped.
+                    self.status_var.set(running_status(value, message[2], message[3]))
                     if self.countdown_var.get():
                         self.countdown_var.set("")
                 elif msg == "countdown":
@@ -2411,7 +2440,9 @@ class AutoClickerApp:
                 "Macro studio records keyboard and mouse activity into shareable .akp files. "
                 "Profiles save one or more configured actions as reusable sequences."
                 " A profile can also store a hotkey of its own, which starts that"
-                " sequence from any app while this window stays in the background.",
+                " sequence from any app while this window stays in the background."
+                " While a sequence runs, the status line names the step it is on, as in"
+                " Step 2 of 5, so a profile that stalls shows where it stopped.",
             ),
             (
                 "Platform permissions",

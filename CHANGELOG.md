@@ -11,6 +11,18 @@ published GitHub release notes and the repository history.
 
 ### Added
 
+- A step count in the status line while a sequence runs, so a stalled profile says
+  where it stopped instead of only how many actions landed. The engine's `status`
+  message now carries the step's place in the pass and the pass's own length beside
+  the running count — `("status", count, index, total)` — and the run plan reads
+  `Running · Step 2 of 5 · 12 actions`. The index counts 1..N within one pass of the
+  profile's steps and returns to 1 when the next repeat cycle starts; a step's own
+  delay is a pause after its action, so it never advances the index on its own, and a
+  drag or a hold is one step like any other. A single action, from the card or from a
+  one-step profile, reports `1 of 1` and keeps the plain count-only line, because one
+  action has no position to place. The final `done` message keeps its existing shape
+  exactly — one argument, the count — so the count-mode tests, the limit message, and
+  the re-queue path read it unchanged.
 - Drag mode beside Mouse, Keyboard, and Text in the Action card, for the gestures a
   click at a point cannot express: a slider, a window move, a file dragged onto a
   folder. The card takes the start point, the end point, the button, and a travel time
