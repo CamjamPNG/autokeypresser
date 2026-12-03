@@ -33,6 +33,8 @@ from autoclicker.app import (
     parse_hotkey,
     parse_profile_hotkey,
     profile_hotkey_plan,
+    run_progress,
+    running_status,
     settings_to_action,
 )
 from autoclicker.engine import PressSettings
@@ -744,7 +746,7 @@ class StartDelayAppTests(unittest.TestCase):
         self.assertEqual(self.app.status_var.get(), "Starting in 3 s")
 
         # The first action ends the pre-roll, so the countdown line goes away.
-        self.app.queue.put(("status", 1))
+        self.app.queue.put(("status", 1, 1, 1))
         self.app._poll_queue()
         self.assertEqual(self.app.countdown_var.get(), "")
 
@@ -1365,6 +1367,30 @@ class DurationLabelTests(unittest.TestCase):
         self.assertEqual(describe_duration(90), "1.5 min")
 
 
+class RunProgressLabelTests(unittest.TestCase):
+    def test_a_sequence_names_the_step_and_the_total(self):
+        self.assertEqual(run_progress(2, 5), "Step 2 of 5")
+        self.assertEqual(run_progress(1, 2), "Step 1 of 2")
+
+    def test_a_single_action_names_no_position(self):
+        self.assertEqual(run_progress(1, 1), "")
+
+    def test_an_empty_sequence_never_reads_step_zero_of_zero(self):
+        self.assertEqual(run_progress(0, 0), "")
+        self.assertEqual(run_progress(1, 0), "")
+
+    def test_an_index_outside_the_run_is_clamped_to_it(self):
+        self.assertEqual(run_progress(0, 5), "Step 1 of 5")
+        self.assertEqual(run_progress(6, 5), "Step 5 of 5")
+        self.assertEqual(run_progress(-3, 4), "Step 1 of 4")
+
+    def test_the_status_line_carries_the_step_beside_the_count(self):
+        self.assertEqual(
+            running_status(12, 2, 5), "Running · Step 2 of 5 · 12 actions"
+        )
+        self.assertEqual(running_status(3, 1, 1), "Running · 3 actions")
+
+
 class ConfigStopAfterTests(unittest.TestCase):
     def setUp(self):
         self.directory = pathlib.Path(tempfile.mkdtemp())
@@ -1855,8 +1881,8 @@ class ConvertedSingleStepLoadTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_app_reports_the_version_the_updater_checks(self):
-        self.assertEqual(updater.CURRENT_VERSION, "2.0.11")
-        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.11")
+        self.assertEqual(updater.CURRENT_VERSION, "2.0.12")
+        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.12")
 
 
 class UpdaterTests(unittest.TestCase):
@@ -2370,7 +2396,9 @@ class ProfileHotkeyRunTests(HotkeyAppTestCase):
             # must not wait for it.
             self.press("<f12>", listener)
             engine_class.return_value.stop.assert_called_once()
-            self.assertEqual(self.app.status_var.get(), "Running · 0 actions")
+            self.assertEqual(
+                self.app.status_var.get(), "Running · Step 1 of 2 · 0 actions"
+            )
 
             self.app._poll_queue()
 
@@ -2458,6 +2486,71 @@ class ProfileHotkeyRunTests(HotkeyAppTestCase):
                 self.app._poll_queue()
 
         after.assert_called_once_with(80, self.app._poll_queue)
+
+
+class RunProgressStatusTests(HotkeyAppTestCase):
+    """The status line names the step a sequence is on while it runs."""
+
+    def start_sequence(self, keys=("a", "b", "c")):
+        with mock.patch.object(app_module, "PressEngine"):
+            self.app.pending_actions = [self.step(key) for key in keys]
+            self.app._start()
+
+    def test_a_sequence_names_its_first_step_before_the_first_action(self):
+        self.start_sequence()
+
+        self.assertEqual(self.app.status_var.get(), "Running · Step 1 of 3 · 0 actions")
+
+    def test_the_status_message_moves_the_line_to_the_step_it_ran(self):
+        self.start_sequence()
+
+        self.app.queue.put(("status", 2, 3, 3))
+        self.app._poll_queue()
+
+        self.assertEqual(self.app.status_var.get(), "Running · Step 3 of 3 · 2 actions")
+
+    def test_the_step_moves_before_the_count_when_a_drag_is_in_flight(self):
+        self.start_sequence()
+
+        # The pre-press emit names the step that is blocking, with the count
+        # that has landed so far, so a drag reads as step 2 for its whole travel.
+        self.app.queue.put(("status", 1, 2, 3))
+        self.app._poll_queue()
+        self.assertEqual(self.app.status_var.get(), "Running · Step 2 of 3 · 1 actions")
+
+        self.app.queue.put(("status", 2, 2, 3))
+        self.app._poll_queue()
+        self.assertEqual(self.app.status_var.get(), "Running · Step 2 of 3 · 2 actions")
+
+    def test_the_line_returns_to_step_one_when_the_next_cycle_starts(self):
+        self.start_sequence()
+
+        self.app.queue.put(("status", 3, 3, 3))
+        self.app.queue.put(("status", 4, 1, 3))
+        self.app._poll_queue()
+
+        self.assertEqual(self.app.status_var.get(), "Running · Step 1 of 3 · 4 actions")
+
+    def test_a_single_action_keeps_the_plain_count_only_line(self):
+        with mock.patch.object(app_module, "PressEngine"):
+            self.app.pending_actions = []
+            self.app._start()
+        self.assertEqual(self.app.status_var.get(), "Running · 0 actions")
+
+        # The engine still reports 1 of 1; there is no position to place.
+        self.app.queue.put(("status", 1, 1, 1))
+        self.app._poll_queue()
+
+        self.assertEqual(self.app.status_var.get(), "Running · 1 actions")
+
+    def test_the_step_clause_clears_when_the_run_stops(self):
+        self.start_sequence()
+
+        self.app.queue.put(("status", 4, 2, 3))
+        self.app.queue.put(("done", 4))
+        self.app._poll_queue()
+
+        self.assertEqual(self.app.status_var.get(), "Stopped · 4 actions")
 
 
 class ProfileHotkeyDialogTests(HotkeyAppTestCase):

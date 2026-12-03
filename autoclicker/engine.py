@@ -19,6 +19,16 @@ _MIN_DEADLINE_SLACK_SECONDS = 0.001
 _DRAG_SLICE_SECONDS = 0.02
 
 
+def run_actions(settings):
+    """The steps a run presses: the queued list, or one plain card action.
+
+    The app's first status line and the engine's own per-action messages both
+    count this one list, so a card run reads one step in both places instead of
+    each building its own fallback that could later disagree with the other.
+    """
+    return settings.actions or [settings]
+
+
 @dataclass
 class PressSettings:
     input_type: str = "mouse"  # "mouse" | "keyboard" | "text"
@@ -88,7 +98,16 @@ class PressEngine:
             deadline = self._deadline()
             done = 0
             cycles = 0
-            actions = self.settings.actions or [self.settings]
+            actions = run_actions(self.settings)
+            # The run counts its steps within one pass, so the index it reports
+            # is the position in the list the loop walks and it returns to 1
+            # when the next pass begins. A step posts twice, once as it starts
+            # and once as its action lands, so the line names the step in flight
+            # for the whole of a drag or a hold rather than the one before it -
+            # a run that hangs inside a step has already said which step it is
+            # on. A per-step delay is a pause after the action and posts nothing,
+            # so it can never add a position.
+            total = len(actions)
             while not self._stop_event.is_set():
                 if self._limit_hit(deadline):
                     break
@@ -96,10 +115,11 @@ class PressEngine:
                 for position, action in enumerate(actions):
                     if self._stop_event.is_set() or self._limit_hit(deadline):
                         break
+                    self.on_status(("status", self.count, position + 1, total))
                     self._press_action(action)
                     self.count += 1
                     done += 1
-                    self.on_status(("status", self.count))
+                    self.on_status(("status", self.count, position + 1, total))
                     if last_cycle and position == len(actions) - 1:
                         # Nothing follows the final press, so waiting here would
                         # hold the run at "Running" for a pause that never ends.
