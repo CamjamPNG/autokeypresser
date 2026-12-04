@@ -513,6 +513,8 @@ class AutoClickerApp:
         self.take_in_draft = False
         self.draft_offered = False
         self.preflight_notice = None
+        self.preflight_rect = None
+        self.draft_notice_window = None
         self.current_theme = self._theme_for_name(self.config.get("theme", "Aurora"))
         self.style = ttk.Style(self.root)
         self._switches = []
@@ -1711,10 +1713,12 @@ class AutoClickerApp:
             self.fixed_row.grid_remove()
 
     def _center_dialog(self, window, width, height):
+        """Centre a window on this one and hand back where it landed."""
         self.root.update_idletasks()
         x = self.root.winfo_rootx() + max((self.root.winfo_width() - width) // 2, 0)
         y = self.root.winfo_rooty() + max((self.root.winfo_height() - height) // 2, 0)
         window.geometry("%dx%d+%d+%d" % (width, height, x, y))
+        return x, y, width, height
 
     # ---------------------------------------------------------------- config
     def _apply_config(self):
@@ -2122,7 +2126,7 @@ class AutoClickerApp:
         # Size to the wrapped text instead of a guessed height, so a long fix
         # is never clipped and a short one leaves no empty space.
         win.update_idletasks()
-        self._center_dialog(win, 560, win.winfo_reqheight())
+        self.preflight_rect = self._center_dialog(win, 560, win.winfo_reqheight())
         win.bind("<Escape>", lambda _event: win.destroy())
         self.preflight_notice = win
 
@@ -2749,20 +2753,37 @@ class AutoClickerApp:
 
         Both startup notices are centred on the same pixels, and the warning
         explains why nothing the app sends will work, so it has to stay visible;
-        the draft notice is the one that moves.
+        the draft notice is the one that moves. The move is clamped to the
+        screen, because on a small display the warning alone can sit low enough
+        that "below it" would push the button row off the bottom edge. When the
+        warning closes with this notice still up, the notice moves back to the
+        centre rather than sitting under dead space.
         """
         warning = self.preflight_notice
-        if warning is None or not warning.winfo_exists():
+        rect = self.preflight_rect
+        if warning is None or rect is None or not warning.winfo_exists():
             return
-        warning.update_idletasks()
+        # Where the warning was put, not what it reports: an unmapped Toplevel
+        # answers 0 for its position, so the placement has to come from the
+        # geometry this app set, which reads the same on every platform.
+        warning_x, warning_y, _warning_width, warning_height = rect
+        height = window.winfo_reqheight()
+        wanted = warning_y + warning_height + 12
+        lowest = self.root.winfo_screenheight() - height - 8
         window.geometry(
-            "560x%d+%d+%d"
-            % (
-                window.winfo_reqheight(),
-                warning.winfo_x(),
-                warning.winfo_y() + warning.winfo_height() + 12,
-            )
+            "560x%d+%d+%d" % (height, warning_x, max(8, min(wanted, lowest)))
         )
+        self.draft_notice_window = window
+        warning.bind("<Destroy>", self._warning_closed, add="+")
+
+    def _warning_closed(self, event):
+        """Centre the draft notice again once the warning it sat under is gone."""
+        if event.widget is not self.preflight_notice:
+            return
+        window = self.draft_notice_window
+        if window is None or not window.winfo_exists():
+            return
+        self._center_dialog(window, 560, window.winfo_reqheight())
 
     def _play_macro(self):
         if self.macro_player and self.macro_player.running:

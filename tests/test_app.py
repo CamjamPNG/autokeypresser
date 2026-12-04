@@ -1,5 +1,6 @@
 import json
 import pathlib
+import re
 import shutil
 import sys
 import tempfile
@@ -832,6 +833,19 @@ class MacroDraftPathTests(unittest.TestCase):
         self.assertFalse(app_module._is_draft_path(draft.replace(".akp", ".bak")))
 
 
+def _notice_box(window):
+    """(width, x, y, height) from a notice's geometry string.
+
+    The string is what the app sets, so it reads the same on X11 and on Windows,
+    where an unmapped Toplevel still reports 0 for winfo_y().
+    """
+    match = re.fullmatch(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", window.geometry())
+    if match is None:
+        raise AssertionError("unexpected geometry: %s" % window.geometry())
+    width, height, x, y = (int(value) for value in match.groups())
+    return width, x, y, height
+
+
 class FakeRecorder:
     """A recorder whose take is handed to stop(), with no pynput thread involved."""
 
@@ -1202,20 +1216,67 @@ class MacroDraftRestoreTests(unittest.TestCase):
         self.assertFalse(self.app.take_in_draft)
         self.assertIn("draft is gone", self.app.macro_status_var.get())
 
-    def test_the_draft_notice_sits_below_the_input_warning(self):
+    def place_both(self, screen_height=None, root_geometry=None):
+        """The input warning and the draft notice, as the app places them.
+
+        The root is shown first: both notices are placed against the main
+        window's geometry, and a withdrawn root answers 1x1 for it. Nothing here
+        waits for the notices themselves to map, because the assertions read the
+        geometry strings the app sets.
+        """
         self.write_draft(2)
+        if root_geometry is not None:
+            self.root.geometry(root_geometry)
+        self.root.deiconify()
+        self.root.update_idletasks()
         warning = preflight.Preflight(preflight.UNSUPPORTED, preflight.WAYLAND_MESSAGE)
         with mock.patch.object(app_module.preflight, "startup_notice", return_value=warning):
             self.app._check_input_support()
+        if screen_height is None:
+            self.app._offer_draft()
+        else:
+            with mock.patch.object(
+                self.app.root, "winfo_screenheight", return_value=screen_height
+            ):
+                self.app._offer_draft()
+        self.root.update_idletasks()
+        warning_window, draft_window = self.notices()
+        return warning_window, draft_window
 
-        self.app._offer_draft()
+    def test_the_draft_notice_sits_below_the_input_warning(self):
+        warning_window, draft_window = self.place_both()
+
+        warning_x, warning_y, warning_height = _notice_box(warning_window)[1:]
+        draft_x, draft_y, draft_height = _notice_box(draft_window)[1:]
+
+        self.assertEqual(draft_x, warning_x)
+        self.assertGreaterEqual(draft_y, warning_y + warning_height)
+        self.assertLessEqual(draft_y + draft_height, draft_window.winfo_screenheight())
+
+    def test_the_draft_notice_is_pulled_onto_a_1366x768_display(self):
+        # The app window and display sizes that used to hang the notice past the
+        # bottom of the screen and take the button row with it.
+        _warning, draft_window = self.place_both(
+            screen_height=768, root_geometry="960x720+120+122"
+        )
+
+        _width, _x, draft_y, draft_height = _notice_box(draft_window)
+
+        self.assertEqual(draft_y, 768 - draft_height - 8)
+        # The button row is packed inside the notice below its message, so a
+        # notice whose bottom is on the screen keeps the row on it too.
+        self.assertLessEqual(draft_y + draft_height, 768)
+
+    def test_the_draft_notice_recentres_when_the_warning_closes(self):
+        warning_window, draft_window = self.place_both()
+        placed = _notice_box(draft_window)[2]
+
+        warning_window.destroy()
         self.root.update_idletasks()
 
-        warning_window, draft_window = self.notices()
-        self.assertGreaterEqual(
-            draft_window.winfo_y(),
-            warning_window.winfo_y() + warning_window.winfo_height(),
-        )
+        centred = _notice_box(draft_window)[2]
+        self.assertTrue(draft_window.winfo_exists())
+        self.assertLess(centred, placed)
 
     def test_the_unreadable_notice_says_how_to_clear_it(self):
         self.draft().write_bytes(b"not a macro at all")
