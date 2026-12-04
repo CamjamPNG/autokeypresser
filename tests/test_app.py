@@ -1,8 +1,10 @@
 import json
 import pathlib
+import re
 import shutil
 import sys
 import tempfile
+import threading
 import tkinter as tk
 from tkinter import ttk
 import unittest
@@ -796,6 +798,563 @@ class MacroPlaybackTests(unittest.TestCase):
 
         box.showerror.assert_not_called()
         player.assert_called_once()
+
+
+class MacroDraftPathTests(unittest.TestCase):
+    """The draft is recognised by the file system's rules, not by exact text."""
+
+    def setUp(self):
+        self.directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        patcher = mock.patch.multiple(
+            config_module,
+            CONFIG_DIR=self.directory,
+            CONFIG_FILE=self.directory / "config.json",
+            LEGACY_CONFIG_FILE=self.directory / "legacy.json",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_draft_path_is_recognised_in_any_case(self):
+        self.assertTrue(
+            app_module._is_draft_path(str(config_module.macro_draft_path()).upper())
+        )
+
+    def test_a_trailing_dot_or_space_is_still_the_draft(self):
+        draft = str(config_module.macro_draft_path())
+
+        self.assertTrue(app_module._is_draft_path(draft + "."))
+        self.assertTrue(app_module._is_draft_path(draft + " "))
+
+    def test_a_different_name_beside_the_draft_is_not_it(self):
+        draft = str(config_module.macro_draft_path())
+
+        self.assertFalse(app_module._is_draft_path(draft + "-2.akp"))
+        self.assertFalse(app_module._is_draft_path(draft.replace(".akp", ".bak")))
+
+
+def _notice_box(window):
+    """(width, x, y, height) from a notice's geometry string.
+
+    The string is what the app sets, so it reads the same on X11 and on Windows,
+    where an unmapped Toplevel still reports 0 for winfo_y().
+    """
+    match = re.fullmatch(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", window.geometry())
+    if match is None:
+        raise AssertionError("unexpected geometry: %s" % window.geometry())
+    width, height, x, y = (int(value) for value in match.groups())
+    return width, x, y, height
+
+
+class FakeRecorder:
+    """A recorder whose take is handed to stop(), with no pynput thread involved."""
+
+    def __init__(self, actions):
+        self.actions = list(actions)
+        self.recording = True
+
+    def stop(self):
+        self.recording = False
+        return list(self.actions)
+
+
+class MacroDraftTests(unittest.TestCase):
+    """The recording stops into a draft in the config directory, never into a saved file."""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest("Tk display unavailable: %s" % exc)
+        self.addCleanup(self.root.destroy)
+        self.root.withdraw()
+        self.directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        patcher = mock.patch.multiple(
+            config_module,
+            CONFIG_DIR=self.directory,
+            CONFIG_FILE=self.directory / "config.json",
+            LEGACY_CONFIG_FILE=self.directory / "legacy.json",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with mock.patch.object(app_module.AutoClickerApp, "_start_hotkey_listener"), \
+             mock.patch.object(app_module.AutoClickerApp, "_check_for_updates"):
+            self.app = app_module.AutoClickerApp(self.root)
+
+    def draft(self):
+        return config_module.macro_draft_path()
+
+    def take(self, count=2):
+        return [
+            {"type": "key", "action": "press", "key": "a", "delay_ms": index}
+            for index in range(count)
+        ]
+
+    def record(self, actions):
+        self.app.recorder = FakeRecorder(actions)
+        self.app._stop_record()
+
+    def saved_actions(self, path):
+        return macro_module.load_macro(path)["actions"]
+
+    def test_the_draft_is_written_when_recording_stops(self):
+        take = self.take(3)
+
+        self.record(take)
+
+        self.assertEqual(self.draft().parent, self.directory)
+        self.assertEqual(self.saved_actions(self.draft()), take)
+        self.assertTrue(self.app.take_in_draft)
+        self.assertIn("draft saved", self.app.macro_status_var.get())
+
+    def test_the_draft_is_the_macro_format_the_loader_already_reads(self):
+        self.record(self.take(2))
+
+        payload = macro_module.load_macro(self.draft())
+
+        self.assertEqual(payload["format"], "AutoKeyPresser Macro")
+        self.assertEqual(payload["name"], app_module.DRAFT_NAME)
+
+    def test_an_empty_recording_leaves_the_previous_draft_alone(self):
+        self.record(self.take(3))
+
+        self.record([])
+
+        self.assertEqual(len(self.saved_actions(self.draft())), 3)
+        self.assertFalse(self.app.take_in_draft)
+
+    def test_a_new_recording_replaces_the_draft_and_says_so(self):
+        self.record(self.take(7))
+        self.assertIn("draft saved", self.app.macro_status_var.get())
+
+        self.record(self.take(2))
+
+        self.assertEqual(len(self.saved_actions(self.draft())), 2)
+        self.assertIn("2 actions", self.app.macro_status_var.get())
+        self.assertIn(
+            "draft replaced the earlier unsaved take", self.app.macro_status_var.get()
+        )
+
+    def test_the_draft_is_written_through_the_atomic_writer(self):
+        calls = []
+        real_atomic = macro_module.save_macro_atomic
+        real_plain = macro_module.save_macro
+
+        def atomic(actions, path, name="Shared macro"):
+            calls.append(("atomic", pathlib.Path(path)))
+            real_atomic(actions, path, name=name)
+
+        def plain(actions, path, name="Shared macro"):
+            calls.append(("plain", pathlib.Path(path)))
+            real_plain(actions, path, name=name)
+
+        with mock.patch.object(app_module.macro, "save_macro_atomic", side_effect=atomic), \
+             mock.patch.object(app_module.macro, "save_macro", side_effect=plain):
+            self.record(self.take(2))
+
+        # The app goes through the atomic writer, which is the only writer that
+        # targets the draft path; its own inner save lands on a temporary name
+        # beside the draft, the observable difference from a plain write.
+        self.assertEqual([kind for kind, _path in calls], ["atomic", "plain"])
+        self.assertEqual(calls[0][1], self.draft())
+        self.assertNotEqual(calls[1][1], self.draft())
+        self.assertEqual(calls[1][1].parent, self.draft().parent)
+
+    def test_a_recording_never_writes_over_a_macro_the_user_saved(self):
+        chosen = self.directory / "morning.akp"
+        self.app.last_macro = self.take(1)
+        with mock.patch.object(app_module, "filedialog") as dialog:
+            dialog.asksaveasfilename.return_value = str(chosen)
+            self.app._save_macro()
+        before = chosen.read_bytes()
+
+        self.record(self.take(5))
+
+        self.assertEqual(chosen.read_bytes(), before)
+        self.assertEqual(len(self.saved_actions(self.draft())), 5)
+
+    def test_saving_under_a_name_removes_the_draft(self):
+        self.record(self.take(2))
+        chosen = self.directory / "kept.akp"
+
+        with mock.patch.object(app_module, "filedialog") as dialog:
+            dialog.asksaveasfilename.return_value = str(chosen)
+            self.app._save_macro()
+
+        self.assertFalse(self.draft().exists())
+        self.assertEqual(len(self.saved_actions(chosen)), 2)
+        self.assertEqual(self.app.macro_status_var.get(), "Macro saved")
+
+    def test_a_cancelled_save_leaves_the_draft(self):
+        self.record(self.take(2))
+
+        with mock.patch.object(app_module, "filedialog") as dialog:
+            dialog.asksaveasfilename.return_value = ""
+            self.app._save_macro()
+
+        self.assertTrue(self.draft().exists())
+        self.assertTrue(self.app.take_in_draft)
+
+    def test_saving_onto_the_draft_path_is_refused(self):
+        self.record(self.take(2))
+        before = self.draft().read_bytes()
+        self.app.last_macro = self.take(1)
+
+        with mock.patch.object(app_module, "filedialog") as dialog, \
+             mock.patch.object(app_module, "messagebox") as box:
+            dialog.asksaveasfilename.return_value = str(self.draft())
+            self.app._save_macro()
+
+        self.assertIn("draft from the last session", box.showwarning.call_args.args[1])
+        self.assertEqual(self.draft().read_bytes(), before)
+
+    def test_closing_the_window_while_recording_writes_the_draft(self):
+        self.app.recorder = FakeRecorder(self.take(2))
+
+        with mock.patch.object(self.app.root, "destroy") as destroy:
+            self.app._on_close()
+
+        destroy.assert_called_once()
+        self.assertEqual(len(self.saved_actions(self.draft())), 2)
+
+    def test_the_draft_is_written_on_the_thread_that_stops_the_recording(self):
+        written_on = []
+        real = macro_module.save_macro_atomic
+
+        def record(actions, path, name="Shared macro"):
+            written_on.append(threading.current_thread())
+            real(actions, path, name=name)
+
+        with mock.patch.object(app_module.macro, "save_macro_atomic", side_effect=record):
+            self.record(self.take(1))
+
+        self.assertEqual(written_on, [threading.current_thread()])
+
+    def test_a_draft_that_cannot_be_written_says_so_and_keeps_the_take(self):
+        with mock.patch.object(
+            app_module.macro, "save_macro_atomic", side_effect=OSError(28, "No space left on device")
+        ):
+            self.record(self.take(2))
+
+        self.assertIn("draft not saved", self.app.macro_status_var.get())
+        self.assertIn("No space left on device", self.app.macro_status_var.get())
+        self.assertEqual(len(self.app.last_macro), 2)
+        self.assertFalse(self.app.take_in_draft)
+
+
+class MacroDraftRestoreTests(unittest.TestCase):
+    """The next launch offers the draft back and leaves it until a named save."""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest("Tk display unavailable: %s" % exc)
+        self.addCleanup(self.root.destroy)
+        self.root.withdraw()
+        self.directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        patcher = mock.patch.multiple(
+            config_module,
+            CONFIG_DIR=self.directory,
+            CONFIG_FILE=self.directory / "config.json",
+            LEGACY_CONFIG_FILE=self.directory / "legacy.json",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with mock.patch.object(app_module.AutoClickerApp, "_start_hotkey_listener"), \
+             mock.patch.object(app_module.AutoClickerApp, "_check_for_updates"):
+            self.app = app_module.AutoClickerApp(self.root)
+
+    def draft(self):
+        return config_module.macro_draft_path()
+
+    def take(self, count=2):
+        return [
+            {"type": "key", "action": "press", "key": "a", "delay_ms": index}
+            for index in range(count)
+        ]
+
+    def write_draft(self, count=3):
+        actions = self.take(count)
+        macro_module.save_macro(actions, self.draft(), name=app_module.DRAFT_NAME)
+        return actions
+
+    def notices(self):
+        self.root.update_idletasks()
+        return [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)]
+
+    def body(self, window):
+        return window.winfo_children()[0]
+
+    def labels(self, window):
+        return " ".join(
+            child.cget("text")
+            for child in self.body(window).winfo_children()
+            if isinstance(child, ttk.Label)
+        )
+
+    def buttons(self, window):
+        found = []
+        for child in self.body(window).winfo_children():
+            if isinstance(child, ttk.Frame):
+                found.extend(w for w in child.winfo_children() if isinstance(w, ttk.Button))
+        return found
+
+    def test_the_offer_names_the_action_count(self):
+        self.write_draft(3)
+
+        self.app._offer_draft()
+
+        windows = self.notices()
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(windows[0].title(), app_module.DRAFT_TITLE)
+        self.assertIn("3 actions", self.labels(windows[0]))
+        self.assertEqual(
+            [button.cget("text") for button in self.buttons(windows[0])],
+            ["Restore", "Not now"],
+        )
+
+    def test_declining_keeps_the_draft_and_never_asks_again(self):
+        self.write_draft(2)
+        self.app._offer_draft()
+        window = self.notices()[0]
+
+        self.buttons(window)[1].invoke()
+        self.root.update_idletasks()
+
+        self.assertFalse(window.winfo_exists())
+        self.assertTrue(self.draft().exists())
+        self.app._offer_draft()
+        self.assertEqual(self.notices(), [])
+
+    def test_restoring_puts_the_take_in_the_studio_as_unsaved_work(self):
+        actions = self.write_draft(2)
+        self.app._offer_draft()
+
+        self.buttons(self.notices()[0])[0].invoke()
+
+        self.assertEqual(self.app.last_macro, actions)
+        self.assertEqual(self.app.last_macro_name, "")
+        self.assertTrue(self.app.take_in_draft)
+        self.assertIn("2 actions", self.app.macro_status_var.get())
+        self.assertTrue(self.draft().exists())
+
+    def test_a_restored_take_saved_under_a_name_takes_the_draft_with_it(self):
+        actions = self.write_draft(2)
+        self.app._offer_draft()
+        self.buttons(self.notices()[0])[0].invoke()
+        chosen = self.directory / "restored.akp"
+
+        with mock.patch.object(app_module, "filedialog") as dialog:
+            dialog.asksaveasfilename.return_value = str(chosen)
+            self.app._save_macro()
+
+        self.assertEqual(macro_module.load_macro(chosen)["actions"], actions)
+        self.assertFalse(self.draft().exists())
+
+    def test_an_unreadable_draft_is_reported_and_left_where_it_is(self):
+        self.draft().write_bytes(b"not a macro at all")
+
+        self.app._offer_draft()
+
+        windows = self.notices()
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(windows[0].title(), app_module.DRAFT_BROKEN_TITLE)
+        self.assertTrue(self.draft().exists())
+        self.assertEqual(self.app.last_macro, [])
+        self.assertIn("could not be read", self.app.macro_status_var.get())
+
+    def test_a_corrupt_draft_reports_the_checksum_rather_than_a_generic_reason(self):
+        self.write_draft(1)
+        data = bytearray(self.draft().read_bytes())
+        data[12] ^= 1
+        self.draft().write_bytes(bytes(data))
+
+        self.app._offer_draft()
+
+        self.assertIn("checksum", self.labels(self.notices()[0]))
+
+    def test_a_take_already_in_the_studio_is_not_replaced(self):
+        self.write_draft(2)
+        self.app.last_macro = self.take(1)
+
+        self.app._offer_draft()
+
+        self.assertEqual(self.notices(), [])
+        self.assertEqual(len(self.app.last_macro), 1)
+
+    def test_restoring_after_a_new_take_reads_the_draft_not_the_notice(self):
+        self.write_draft(3)
+        self.app._offer_draft()
+        window = self.notices()[0]
+        newer = self.take(2)
+        self.app.recorder = FakeRecorder(newer)
+        self.app._stop_record()
+
+        self.buttons(window)[0].invoke()
+
+        self.assertEqual(self.app.last_macro, newer)
+        self.assertTrue(self.app.take_in_draft)
+        chosen = self.directory / "kept.akp"
+        with mock.patch.object(app_module, "filedialog") as dialog:
+            dialog.asksaveasfilename.return_value = str(chosen)
+            self.app._save_macro()
+        self.assertEqual(macro_module.load_macro(chosen)["actions"], newer)
+        self.assertFalse(self.draft().exists())
+
+    def test_restoring_a_draft_that_has_gone_says_so(self):
+        self.write_draft(2)
+        self.app._offer_draft()
+        window = self.notices()[0]
+        self.draft().unlink()
+
+        self.buttons(window)[0].invoke()
+
+        self.assertEqual(self.app.last_macro, [])
+        self.assertFalse(self.app.take_in_draft)
+        self.assertIn("draft is gone", self.app.macro_status_var.get())
+
+    def place_both(self, screen_height=None, root_geometry=None):
+        """The input warning and the draft notice, as the app places them.
+
+        The root is shown first: both notices are placed against the main
+        window's geometry, and a withdrawn root answers 1x1 for it. Nothing here
+        waits for the notices themselves to map, because the assertions read the
+        geometry strings the app sets.
+        """
+        self.write_draft(2)
+        if root_geometry is not None:
+            self.root.geometry(root_geometry)
+        self.root.deiconify()
+        self.root.update_idletasks()
+        warning = preflight.Preflight(preflight.UNSUPPORTED, preflight.WAYLAND_MESSAGE)
+        with mock.patch.object(app_module.preflight, "startup_notice", return_value=warning):
+            self.app._check_input_support()
+        if screen_height is None:
+            self.app._offer_draft()
+        else:
+            with mock.patch.object(
+                self.app.root, "winfo_screenheight", return_value=screen_height
+            ):
+                self.app._offer_draft()
+        self.root.update_idletasks()
+        warning_window, draft_window = self.notices()
+        return warning_window, draft_window
+
+    def test_the_draft_notice_sits_below_the_input_warning(self):
+        warning_window, draft_window = self.place_both()
+
+        warning_x, warning_y, warning_height = _notice_box(warning_window)[1:]
+        draft_x, draft_y, draft_height = _notice_box(draft_window)[1:]
+
+        self.assertEqual(draft_x, warning_x)
+        self.assertGreaterEqual(draft_y, warning_y + warning_height)
+        self.assertLessEqual(draft_y + draft_height, draft_window.winfo_screenheight())
+
+    def test_a_screen_too_short_for_both_raises_the_pair_instead_of_overlapping(self):
+        # The 768-high display and 780-high window of the Windows runner, where
+        # "below the warning" alone puts this notice's top above the warning's
+        # bottom and both would be clipped.
+        warning_window, draft_window = self.place_both(screen_height=768)
+
+        _warning_width, warning_x, warning_y, warning_height = _notice_box(warning_window)
+        _draft_width, draft_x, draft_y, draft_height = _notice_box(draft_window)
+
+        self.assertEqual(draft_x, warning_x)
+        self.assertGreaterEqual(warning_y, 8)
+        self.assertGreaterEqual(draft_y, warning_y + warning_height)
+        self.assertLessEqual(draft_y + draft_height, 760)
+
+    def test_a_screen_too_short_even_for_the_pair_still_keeps_both_on_it(self):
+        # Below the height of the two notices together the warning starts at the
+        # top of the screen and the clamp, not the raise, decides where this one
+        # goes; overlap is unavoidable there, being off screen is not.
+        warning_window, draft_window = self.place_both(screen_height=600)
+
+        _warning_width, _warning_x, warning_y, _warning_height = _notice_box(warning_window)
+        _draft_width, _draft_x, draft_y, draft_height = _notice_box(draft_window)
+
+        # Where the window manager puts the warning is its business - macOS
+        # shifts it - so the thing asserted is where this notice ended up.
+        self.assertGreaterEqual(warning_y, 0)
+        self.assertGreaterEqual(draft_y, 8)
+        self.assertLessEqual(draft_y + draft_height, 592)
+
+    def test_the_draft_notice_is_pulled_onto_a_1366x768_display(self):
+        # The app window and display sizes that used to hang the notice past the
+        # bottom of the screen and take the button row with it.
+        warning_window, draft_window = self.place_both(
+            screen_height=768, root_geometry="960x720+120+122"
+        )
+
+        _warning_width, _warning_x, warning_y, warning_height = _notice_box(warning_window)
+        _width, _x, draft_y, draft_height = _notice_box(draft_window)
+
+        self.assertEqual(draft_y, 768 - draft_height - 8)
+        self.assertGreaterEqual(draft_y, warning_y + warning_height)
+        # The button row is packed inside the notice below its message, so a
+        # notice whose bottom is on the screen keeps the row on it too.
+        self.assertLessEqual(draft_y + draft_height, 768)
+
+    def test_the_draft_notice_follows_where_the_warning_was_placed(self):
+        """The placement comes from the rect the app set, not live window state.
+
+        A warning that has not mapped reports 0 for its position on Windows and
+        its real position on X11, so the draft notice is placed from the rect
+        _center_dialog handed back; moving the window behind the app's back must
+        not move the next notice with it.
+        """
+        warning_window, _draft = self.place_both()
+        warning_window.geometry("560x481+300+50")
+        self.root.update_idletasks()
+
+        second = self.app._draft_notice("Second notice", "Short", [])
+
+        _width, x, y, height = _notice_box(second)
+        rect_x, rect_y, _rect_width, rect_height = self.app.preflight_rect
+        self.assertEqual(x, rect_x)
+        self.assertEqual(
+            y,
+            min(rect_y + rect_height + 12, self.root.winfo_screenheight() - height - 8),
+        )
+        self.assertNotEqual(rect_x, 300)
+
+    def test_the_draft_notice_recentres_when_the_warning_closes(self):
+        warning_window, draft_window = self.place_both()
+        placed = _notice_box(draft_window)[2]
+
+        warning_window.destroy()
+        self.root.update_idletasks()
+
+        centred = _notice_box(draft_window)[2]
+        self.assertTrue(draft_window.winfo_exists())
+        self.assertLess(centred, placed)
+
+    def test_the_unreadable_notice_says_how_to_clear_it(self):
+        self.draft().write_bytes(b"not a macro at all")
+
+        self.app._offer_draft()
+
+        text = self.labels(self.notices()[0])
+        self.assertIn(str(self.draft()), text)
+        self.assertIn("Deleting that file", text)
+
+    def test_loading_a_named_macro_leaves_the_draft_alone(self):
+        self.write_draft(2)
+        other = self.directory / "other.akp"
+        macro_module.save_macro(self.take(1), other)
+
+        self.app._load_macro(str(other))
+        chosen = self.directory / "saved-other.akp"
+        with mock.patch.object(app_module, "filedialog") as dialog:
+            dialog.asksaveasfilename.return_value = str(chosen)
+            self.app._save_macro()
+
+        self.assertFalse(self.app.take_in_draft)
+        self.assertTrue(macro_module.load_macro(chosen))
+        self.assertTrue(self.draft().exists())
 
 
 class ProfileStepDialogTests(unittest.TestCase):
@@ -1881,8 +2440,8 @@ class ConvertedSingleStepLoadTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_app_reports_the_version_the_updater_checks(self):
-        self.assertEqual(updater.CURRENT_VERSION, "2.0.12")
-        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.12")
+        self.assertEqual(updater.CURRENT_VERSION, "2.0.13")
+        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.13")
 
 
 class UpdaterTests(unittest.TestCase):

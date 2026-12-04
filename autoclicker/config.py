@@ -5,6 +5,22 @@ CONFIG_DIR = Path.home() / ".autokeypresser"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 LEGACY_CONFIG_FILE = Path.home() / ".op_auto_clicker" / "config.json"
 
+# Where the take from the last recording waits for the next launch. The leading
+# dot keeps it out of a picker's listing on Linux and macOS - not on Windows,
+# where the dialog shows dot files - so the macro studio's own path check, which
+# is case-folded, is what stops a Save from landing on the draft anywhere.
+MACRO_DRAFT_NAME = ".recording-draft.akp"
+
+
+def macro_draft_path():
+    """The draft macro's path, read from CONFIG_DIR when it is asked for.
+
+    Reading the directory at call time lets a caller point CONFIG_DIR elsewhere
+    - a test's temporary folder - and have the draft follow it.
+    """
+    return CONFIG_DIR / MACRO_DRAFT_NAME
+
+
 DEFAULTS = {
     "input_type": "mouse",
     "mouse_button": "left",

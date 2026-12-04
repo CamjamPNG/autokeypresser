@@ -1,3 +1,4 @@
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -41,6 +42,77 @@ class MacroFormatTests(unittest.TestCase):
             path.write_bytes(b"not an AutoKeyPresser macro")
             with self.assertRaises(macro.MacroFormatError):
                 macro.load_macro(path)
+
+
+class MacroAtomicSaveTests(unittest.TestCase):
+    """A write that fails must leave the macro already on disk exactly as it was."""
+
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+
+    def test_a_successful_atomic_save_round_trips(self):
+        actions = [{"type": "key", "action": "press", "key": "a", "delay_ms": 5}]
+        path = self.directory / "kept.akp"
+
+        macro.save_macro_atomic(actions, path, name="Kept")
+
+        self.assertEqual(macro.load_macro(path)["actions"], actions)
+        self.assertEqual(sorted(p.name for p in self.directory.iterdir()), ["kept.akp"])
+
+    def test_the_temporary_file_is_written_beside_the_target(self):
+        path = self.directory / "kept.akp"
+        renamed = []
+        real_replace = macro.os.replace
+
+        def record(source, target):
+            renamed.append((Path(source).parent, Path(target).parent))
+            real_replace(source, target)
+
+        with mock.patch.object(macro.os, "replace", side_effect=record):
+            macro.save_macro_atomic([], path)
+
+        self.assertEqual(renamed, [(self.directory, self.directory)])
+
+    def test_the_new_file_is_flushed_before_the_rename(self):
+        path = self.directory / "kept.akp"
+        order = []
+        real_replace = macro.os.replace
+        real_fsync = macro.os.fsync
+
+        def record_replace(source, target):
+            order.append("replace")
+            real_replace(source, target)
+
+        def record_fsync(descriptor):
+            order.append("fsync")
+            real_fsync(descriptor)
+
+        with mock.patch.object(macro.os, "replace", side_effect=record_replace), \
+             mock.patch.object(macro.os, "fsync", side_effect=record_fsync):
+            macro.save_macro_atomic([], path)
+
+        self.assertGreaterEqual(order.count("fsync"), 1)
+        # The temporary file is flushed before the rename that replaces the old
+        # copy; the directory is flushed after it, which is what pins the entry.
+        self.assertLess(order.index("fsync"), order.index("replace"))
+        self.assertEqual(macro.load_macro(path)["actions"], [])
+
+    def test_a_failed_write_leaves_the_previous_file_intact(self):
+        kept = [{"type": "key", "action": "press", "key": "b", "delay_ms": 9}]
+        path = self.directory / "kept.akp"
+        macro.save_macro(kept, path)
+
+        def half_written(actions, target, name="Shared macro"):
+            Path(target).write_bytes(b"AKPMACRO")
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(macro, "save_macro", side_effect=half_written):
+            with self.assertRaises(OSError):
+                macro.save_macro_atomic([{"type": "key"}], path)
+
+        self.assertEqual(macro.load_macro(path)["actions"], kept)
+        self.assertEqual([p.name for p in self.directory.iterdir()], ["kept.akp"])
 
 
 class MacroInputTests(unittest.TestCase):
