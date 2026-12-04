@@ -2766,12 +2766,23 @@ class AutoClickerApp:
         # Where the warning was put, not what it reports: an unmapped Toplevel
         # answers 0 for its position, so the placement has to come from the
         # geometry this app set, which reads the same on every platform.
-        warning_x, warning_y, _warning_width, warning_height = rect
+        warning_x, warning_y, warning_width, warning_height = rect
         height = window.winfo_reqheight()
-        wanted = warning_y + warning_height + 12
-        lowest = self.root.winfo_screenheight() - height - 8
+        bottom = self.root.winfo_screenheight() - 8
+        below = warning_y + warning_height + 12
+        if below + height > bottom:
+            # The two do not fit under the warning where it was centred, so the
+            # pair is raised rather than overlapped or pushed off the screen: the
+            # warning keeps every word of its explanation visible and this notice
+            # follows it down.
+            warning_y = max(8, bottom - height - 12 - warning_height)
+            warning.geometry(
+                "%dx%d+%d+%d" % (warning_width, warning_height, warning_x, warning_y)
+            )
+            self.preflight_rect = (warning_x, warning_y, warning_width, warning_height)
+            below = warning_y + warning_height + 12
         window.geometry(
-            "560x%d+%d+%d" % (height, warning_x, max(8, min(wanted, lowest)))
+            "560x%d+%d+%d" % (height, warning_x, max(8, min(below, bottom - height)))
         )
         self.draft_notice_window = window
         warning.bind("<Destroy>", self._warning_closed, add="+")

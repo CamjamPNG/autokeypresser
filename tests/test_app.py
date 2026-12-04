@@ -1253,16 +1253,32 @@ class MacroDraftRestoreTests(unittest.TestCase):
         self.assertGreaterEqual(draft_y, warning_y + warning_height)
         self.assertLessEqual(draft_y + draft_height, draft_window.winfo_screenheight())
 
+    def test_a_screen_too_short_for_both_raises_the_pair_instead_of_overlapping(self):
+        # The 768-high display and 780-high window of the Windows runner, where
+        # "below the warning" alone puts this notice's top above the warning's
+        # bottom and both would be clipped.
+        warning_window, draft_window = self.place_both(screen_height=768)
+
+        _warning_width, warning_x, warning_y, warning_height = _notice_box(warning_window)
+        _draft_width, draft_x, draft_y, draft_height = _notice_box(draft_window)
+
+        self.assertEqual(draft_x, warning_x)
+        self.assertGreaterEqual(warning_y, 8)
+        self.assertGreaterEqual(draft_y, warning_y + warning_height)
+        self.assertLessEqual(draft_y + draft_height, 760)
+
     def test_the_draft_notice_is_pulled_onto_a_1366x768_display(self):
         # The app window and display sizes that used to hang the notice past the
         # bottom of the screen and take the button row with it.
-        _warning, draft_window = self.place_both(
+        warning_window, draft_window = self.place_both(
             screen_height=768, root_geometry="960x720+120+122"
         )
 
+        _warning_width, _warning_x, warning_y, warning_height = _notice_box(warning_window)
         _width, _x, draft_y, draft_height = _notice_box(draft_window)
 
         self.assertEqual(draft_y, 768 - draft_height - 8)
+        self.assertGreaterEqual(draft_y, warning_y + warning_height)
         # The button row is packed inside the notice below its message, so a
         # notice whose bottom is on the screen keeps the row on it too.
         self.assertLessEqual(draft_y + draft_height, 768)
