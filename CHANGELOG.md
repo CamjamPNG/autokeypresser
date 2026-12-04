@@ -19,17 +19,24 @@ published GitHub release notes and the repository history.
   buttons or Escape. Declining with "Not now" keeps the draft rather than deleting it,
   because the draft is the only copy of that take. The draft goes away when the take is
   saved under a name or replaced by a new recording, and only then: a restore that is
-  never saved, or a `.akp` loaded from elsewhere, leaves it in place. Its name begins
-  with a dot, so a file picker's listing never offers it, and Save refuses to write to
-  that path even when the name is typed into the dialog — a restored take can never be
-  mistaken for a saved file, and a cancelled save writes nothing. The write goes through
-  a temporary file in the same directory and `os.replace`, so a crash or a full disk
-  mid-write leaves the previous draft intact instead of a truncated file the checksum
-  would reject; an empty take is not written at all, so stopping a recording the instant
-  it starts cannot wipe a larger draft from an earlier session. Closing the window while
+  never saved, or a `.akp` loaded from elsewhere, leaves it in place. Recording over an
+  earlier draft says so — `Recorded 12 actions · draft replaced the earlier unsaved
+  take` — instead of reporting a fresh save. Save refuses to write to the draft's path
+  even when that name is typed into the dialog, case-folded and tolerant of the trailing
+  dots Windows drops, so a restored take can never be mistaken for a saved file and a
+  cancelled save writes nothing; the leading dot only keeps the file out of a picker's
+  listing on Linux and macOS, so the name check is what protects it on every platform.
+  Restore reads the draft again when it is clicked, so a notice left open while a new
+  take is recorded cannot swap the older take in and delete the newer one. The write goes
+  through a temporary file in the same directory, is flushed to disk, and is renamed with
+  `os.replace`, so a crash or a full disk mid-write leaves the previous draft intact
+  instead of a truncated file the checksum would reject; an empty take is not written at
+  all, so stopping a recording the instant it starts cannot wipe a larger draft from an
+  earlier session. Closing the window while
   a recording runs stops it first, which is the case that used to lose the take. A draft
   that cannot be read is named in a notice with the loader's own reason and left on disk
-  rather than deleted or silently skipped. The file is written on the Tk thread, the same
+  rather than deleted or silently skipped, and the notice says deleting that file is what
+  stops it. The file is written on the Tk thread, the same
   thread that stops the recorder, and no new work touches the window from another thread.
 - A step count in the status line while a sequence runs, so a stalled profile says
   where it stopped instead of only how many actions landed. The engine's `status`

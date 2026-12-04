@@ -461,15 +461,25 @@ def profile_hotkey_plan(toggle_combo, profiles_data):
 def _is_draft_path(path):
     """True when a chosen save target is the restore draft.
 
-    The draft's name starts with a dot, so a file picker's listing never offers
-    it, and this covers the one route a picker still has: that exact name typed
-    into the dialog. Saving onto the draft would replace the take it holds with
-    itself and report success.
+    The draft's name starts with a dot, which keeps it out of the picker's list
+    on Linux and macOS but not on Windows, so this comparison is what protects
+    it on every platform: saving onto the draft would replace the take it holds
+    with itself, report success, and then unlink a file the user thinks they
+    saved under that name. The comparison is case-folded and drops trailing dots
+    and spaces because NTFS and APFS treat `.RECORDING-DRAFT.AKP` and
+    `...akp.` as the same file while a plain string compare does not.
     """
     try:
-        return pathlib.Path(path).resolve() == macro_draft_path().resolve()
+        chosen = pathlib.Path(path).resolve()
+        draft = macro_draft_path().resolve()
     except OSError:
         return False
+    return _path_key(chosen) == _path_key(draft)
+
+
+def _path_key(path):
+    """A path as the file system would match it: no case, no trailing dots."""
+    return str(path).rstrip(". ").casefold()
 
 
 class AutoClickerApp:
@@ -502,6 +512,7 @@ class AutoClickerApp:
         # removes the draft only when it really has been saved under a name.
         self.take_in_draft = False
         self.draft_offered = False
+        self.preflight_notice = None
         self.current_theme = self._theme_for_name(self.config.get("theme", "Aurora"))
         self.style = ttk.Style(self.root)
         self._switches = []
@@ -2113,6 +2124,7 @@ class AutoClickerApp:
         win.update_idletasks()
         self._center_dialog(win, 560, win.winfo_reqheight())
         win.bind("<Escape>", lambda _event: win.destroy())
+        self.preflight_notice = win
 
     # ----------------------------------------------------------------- hotkey
     def _toggle_hotkey(self):
@@ -2553,12 +2565,20 @@ class AutoClickerApp:
         self.last_macro_name = ""
         self.recorder = None
         self.record_button.config(text="Record", style="Record.TButton")
+        # Read before the write: a draft already there is one this take is
+        # about to destroy, and saying so is the difference between replacing it
+        # and losing it quietly.
+        replaced = macro_draft_path().exists()
         problem = self._write_draft(self.last_macro)
         line = "Recorded %d actions" % len(self.last_macro)
         if not self.last_macro:
             self.macro_status_var.set(line)
         elif problem:
             self.macro_status_var.set("%s · draft not saved (%s)" % (line, problem))
+        elif replaced:
+            self.macro_status_var.set(
+                "%s · draft replaced the earlier unsaved take" % line
+            )
         else:
             self.macro_status_var.set("%s · draft saved" % line)
 
@@ -2633,7 +2653,7 @@ class AutoClickerApp:
 
         def restore():
             window.destroy()
-            self._restore_draft(actions)
+            self._restore_draft()
 
         window = self._draft_notice(
             DRAFT_TITLE,
@@ -2644,17 +2664,36 @@ class AutoClickerApp:
             ],
         )
 
-    def _restore_draft(self, actions):
-        """Put the draft back in the studio as unsaved work.
+    def _restore_draft(self):
+        """Put whatever the draft holds now back in the studio as unsaved work.
 
-        The name stays empty and take_in_draft stays true, so Save still asks
-        for a file name and only a save under one removes the draft.
+        The notice is not modal, so a recording can run and replace the draft
+        while it sits open. Reading the file again here, rather than installing
+        the take the notice was built from, is what keeps take_in_draft honest:
+        the studio holds exactly the actions a later Save will remove from disk,
+        so no click can swap an old take in and delete a new one.
         """
+        path = macro_draft_path()
+        try:
+            payload = macro.load_macro(path)
+        except FileNotFoundError:
+            self.macro_status_var.set("The draft is gone - nothing to restore")
+            return
+        except macro.MacroFormatError as exc:
+            self._report_broken_draft(path, str(exc))
+            return
+        except OSError as exc:
+            self._report_broken_draft(path, str(exc))
+            return
+        actions = payload["actions"]
+        if not actions:
+            self.macro_status_var.set("The draft holds no actions - nothing to restore")
+            return
         self.last_macro = list(actions)
         self.last_macro_name = ""
         self.take_in_draft = True
         self.macro_status_var.set(
-            "Restored draft (%d actions) - save it under a name" % len(self.last_macro)
+            "Restored draft (%d actions) - save it under a name" % len(actions)
         )
 
     def _report_broken_draft(self, path, reason):
@@ -2669,7 +2708,8 @@ class AutoClickerApp:
         window = self._draft_notice(
             DRAFT_BROKEN_TITLE,
             "The recording AutoKeyPresser kept from the last session cannot be"
-            " restored: %s\n\nIt is left at %s in case you want to look at it."
+            " restored: %s\n\nIt is left at %s. Deleting that file is what stops"
+            " this notice; nothing else does, because this build cannot read it."
             % (reason, path),
             [("Dismiss", lambda: window.destroy(), "Primary.TButton")],
         )
@@ -2700,8 +2740,29 @@ class AutoClickerApp:
         # Size to the wrapped text so a long reason is never clipped.
         window.update_idletasks()
         self._center_dialog(window, 560, window.winfo_reqheight())
+        self._below_open_warning(window)
         window.bind("<Escape>", lambda _event: window.destroy())
         return window
+
+    def _below_open_warning(self, window):
+        """Move a notice under the input warning instead of on top of it.
+
+        Both startup notices are centred on the same pixels, and the warning
+        explains why nothing the app sends will work, so it has to stay visible;
+        the draft notice is the one that moves.
+        """
+        warning = self.preflight_notice
+        if warning is None or not warning.winfo_exists():
+            return
+        warning.update_idletasks()
+        window.geometry(
+            "560x%d+%d+%d"
+            % (
+                window.winfo_reqheight(),
+                warning.winfo_x(),
+                warning.winfo_y() + warning.winfo_height() + 12,
+            )
+        )
 
     def _play_macro(self):
         if self.macro_player and self.macro_player.running:

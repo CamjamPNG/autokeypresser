@@ -5,9 +5,10 @@ CONFIG_DIR = Path.home() / ".autokeypresser"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 LEGACY_CONFIG_FILE = Path.home() / ".op_auto_clicker" / "config.json"
 
-# Where the take from the last recording waits for the next launch. The name
-# begins with a dot, so a file picker's listing never offers it as a target, and
-# the macro studio refuses to save over it even when the name is typed by hand.
+# Where the take from the last recording waits for the next launch. The leading
+# dot keeps it out of a picker's listing on Linux and macOS - not on Windows,
+# where the dialog shows dot files - so the macro studio's own path check, which
+# is case-folded, is what stops a Save from landing on the draft anywhere.
 MACRO_DRAFT_NAME = ".recording-draft.akp"
 
 

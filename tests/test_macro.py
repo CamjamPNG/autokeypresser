@@ -74,6 +74,30 @@ class MacroAtomicSaveTests(unittest.TestCase):
 
         self.assertEqual(renamed, [(self.directory, self.directory)])
 
+    def test_the_new_file_is_flushed_before_the_rename(self):
+        path = self.directory / "kept.akp"
+        order = []
+        real_replace = macro.os.replace
+        real_fsync = macro.os.fsync
+
+        def record_replace(source, target):
+            order.append("replace")
+            real_replace(source, target)
+
+        def record_fsync(descriptor):
+            order.append("fsync")
+            real_fsync(descriptor)
+
+        with mock.patch.object(macro.os, "replace", side_effect=record_replace), \
+             mock.patch.object(macro.os, "fsync", side_effect=record_fsync):
+            macro.save_macro_atomic([], path)
+
+        self.assertGreaterEqual(order.count("fsync"), 1)
+        # The temporary file is flushed before the rename that replaces the old
+        # copy; the directory is flushed after it, which is what pins the entry.
+        self.assertLess(order.index("fsync"), order.index("replace"))
+        self.assertEqual(macro.load_macro(path)["actions"], [])
+
     def test_a_failed_write_leaves_the_previous_file_intact(self):
         kept = [{"type": "key", "action": "press", "key": "b", "delay_ms": 9}]
         path = self.directory / "kept.akp"

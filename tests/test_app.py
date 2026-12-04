@@ -799,6 +799,39 @@ class MacroPlaybackTests(unittest.TestCase):
         player.assert_called_once()
 
 
+class MacroDraftPathTests(unittest.TestCase):
+    """The draft is recognised by the file system's rules, not by exact text."""
+
+    def setUp(self):
+        self.directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        patcher = mock.patch.multiple(
+            config_module,
+            CONFIG_DIR=self.directory,
+            CONFIG_FILE=self.directory / "config.json",
+            LEGACY_CONFIG_FILE=self.directory / "legacy.json",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_draft_path_is_recognised_in_any_case(self):
+        self.assertTrue(
+            app_module._is_draft_path(str(config_module.macro_draft_path()).upper())
+        )
+
+    def test_a_trailing_dot_or_space_is_still_the_draft(self):
+        draft = str(config_module.macro_draft_path())
+
+        self.assertTrue(app_module._is_draft_path(draft + "."))
+        self.assertTrue(app_module._is_draft_path(draft + " "))
+
+    def test_a_different_name_beside_the_draft_is_not_it(self):
+        draft = str(config_module.macro_draft_path())
+
+        self.assertFalse(app_module._is_draft_path(draft + "-2.akp"))
+        self.assertFalse(app_module._is_draft_path(draft.replace(".akp", ".bak")))
+
+
 class FakeRecorder:
     """A recorder whose take is handed to stop(), with no pynput thread involved."""
 
@@ -877,12 +910,42 @@ class MacroDraftTests(unittest.TestCase):
         self.assertEqual(len(self.saved_actions(self.draft())), 3)
         self.assertFalse(self.app.take_in_draft)
 
-    def test_a_new_recording_replaces_the_draft(self):
-        self.record(self.take(1))
+    def test_a_new_recording_replaces_the_draft_and_says_so(self):
+        self.record(self.take(7))
+        self.assertIn("draft saved", self.app.macro_status_var.get())
 
-        self.record(self.take(4))
+        self.record(self.take(2))
 
-        self.assertEqual(len(self.saved_actions(self.draft())), 4)
+        self.assertEqual(len(self.saved_actions(self.draft())), 2)
+        self.assertIn("2 actions", self.app.macro_status_var.get())
+        self.assertIn(
+            "draft replaced the earlier unsaved take", self.app.macro_status_var.get()
+        )
+
+    def test_the_draft_is_written_through_the_atomic_writer(self):
+        calls = []
+        real_atomic = macro_module.save_macro_atomic
+        real_plain = macro_module.save_macro
+
+        def atomic(actions, path, name="Shared macro"):
+            calls.append(("atomic", pathlib.Path(path)))
+            real_atomic(actions, path, name=name)
+
+        def plain(actions, path, name="Shared macro"):
+            calls.append(("plain", pathlib.Path(path)))
+            real_plain(actions, path, name=name)
+
+        with mock.patch.object(app_module.macro, "save_macro_atomic", side_effect=atomic), \
+             mock.patch.object(app_module.macro, "save_macro", side_effect=plain):
+            self.record(self.take(2))
+
+        # The app goes through the atomic writer, which is the only writer that
+        # targets the draft path; its own inner save lands on a temporary name
+        # beside the draft, the observable difference from a plain write.
+        self.assertEqual([kind for kind, _path in calls], ["atomic", "plain"])
+        self.assertEqual(calls[0][1], self.draft())
+        self.assertNotEqual(calls[1][1], self.draft())
+        self.assertEqual(calls[1][1].parent, self.draft().parent)
 
     def test_a_recording_never_writes_over_a_macro_the_user_saved(self):
         chosen = self.directory / "morning.akp"
@@ -935,10 +998,10 @@ class MacroDraftTests(unittest.TestCase):
     def test_closing_the_window_while_recording_writes_the_draft(self):
         self.app.recorder = FakeRecorder(self.take(2))
 
-        with mock.patch.object(self.app, "root") as root:
+        with mock.patch.object(self.app.root, "destroy") as destroy:
             self.app._on_close()
 
-        root.destroy.assert_called_once()
+        destroy.assert_called_once()
         self.assertEqual(len(self.saved_actions(self.draft())), 2)
 
     def test_the_draft_is_written_on_the_thread_that_stops_the_recording(self):
@@ -1107,6 +1170,61 @@ class MacroDraftRestoreTests(unittest.TestCase):
 
         self.assertEqual(self.notices(), [])
         self.assertEqual(len(self.app.last_macro), 1)
+
+    def test_restoring_after_a_new_take_reads_the_draft_not_the_notice(self):
+        self.write_draft(3)
+        self.app._offer_draft()
+        window = self.notices()[0]
+        newer = self.take(2)
+        self.app.recorder = FakeRecorder(newer)
+        self.app._stop_record()
+
+        self.buttons(window)[0].invoke()
+
+        self.assertEqual(self.app.last_macro, newer)
+        self.assertTrue(self.app.take_in_draft)
+        chosen = self.directory / "kept.akp"
+        with mock.patch.object(app_module, "filedialog") as dialog:
+            dialog.asksaveasfilename.return_value = str(chosen)
+            self.app._save_macro()
+        self.assertEqual(macro_module.load_macro(chosen)["actions"], newer)
+        self.assertFalse(self.draft().exists())
+
+    def test_restoring_a_draft_that_has_gone_says_so(self):
+        self.write_draft(2)
+        self.app._offer_draft()
+        window = self.notices()[0]
+        self.draft().unlink()
+
+        self.buttons(window)[0].invoke()
+
+        self.assertEqual(self.app.last_macro, [])
+        self.assertFalse(self.app.take_in_draft)
+        self.assertIn("draft is gone", self.app.macro_status_var.get())
+
+    def test_the_draft_notice_sits_below_the_input_warning(self):
+        self.write_draft(2)
+        warning = preflight.Preflight(preflight.UNSUPPORTED, preflight.WAYLAND_MESSAGE)
+        with mock.patch.object(app_module.preflight, "startup_notice", return_value=warning):
+            self.app._check_input_support()
+
+        self.app._offer_draft()
+        self.root.update_idletasks()
+
+        warning_window, draft_window = self.notices()
+        self.assertGreaterEqual(
+            draft_window.winfo_y(),
+            warning_window.winfo_y() + warning_window.winfo_height(),
+        )
+
+    def test_the_unreadable_notice_says_how_to_clear_it(self):
+        self.draft().write_bytes(b"not a macro at all")
+
+        self.app._offer_draft()
+
+        text = self.labels(self.notices()[0])
+        self.assertIn(str(self.draft()), text)
+        self.assertIn("Deleting that file", text)
 
     def test_loading_a_named_macro_leaves_the_draft_alone(self):
         self.write_draft(2)
