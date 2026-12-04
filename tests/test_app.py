@@ -1267,6 +1267,18 @@ class MacroDraftRestoreTests(unittest.TestCase):
         self.assertGreaterEqual(draft_y, warning_y + warning_height)
         self.assertLessEqual(draft_y + draft_height, 760)
 
+    def test_a_screen_too_short_even_for_the_pair_still_keeps_both_on_it(self):
+        # Below the height of the two notices together the warning starts at the
+        # top of the screen and the clamp, not the raise, decides where this one
+        # goes; overlap is unavoidable there, being off screen is not.
+        warning_window, draft_window = self.place_both(screen_height=600)
+
+        _warning_width, _warning_x, warning_y, _warning_height = _notice_box(warning_window)
+        _draft_width, _draft_x, draft_y, draft_height = _notice_box(draft_window)
+
+        self.assertEqual(warning_y, 8)
+        self.assertLessEqual(draft_y + draft_height, 592)
+
     def test_the_draft_notice_is_pulled_onto_a_1366x768_display(self):
         # The app window and display sizes that used to hang the notice past the
         # bottom of the screen and take the button row with it.
