@@ -1267,6 +1267,29 @@ class MacroDraftRestoreTests(unittest.TestCase):
         # notice whose bottom is on the screen keeps the row on it too.
         self.assertLessEqual(draft_y + draft_height, 768)
 
+    def test_the_draft_notice_follows_where_the_warning_was_placed(self):
+        """The placement comes from the rect the app set, not live window state.
+
+        A warning that has not mapped reports 0 for its position on Windows and
+        its real position on X11, so the draft notice is placed from the rect
+        _center_dialog handed back; moving the window behind the app's back must
+        not move the next notice with it.
+        """
+        warning_window, _draft = self.place_both()
+        warning_window.geometry("560x481+300+50")
+        self.root.update_idletasks()
+
+        second = self.app._draft_notice("Second notice", "Short", [])
+
+        _width, x, y, height = _notice_box(second)
+        rect_x, rect_y, _rect_width, rect_height = self.app.preflight_rect
+        self.assertEqual(x, rect_x)
+        self.assertEqual(
+            y,
+            min(rect_y + rect_height + 12, self.root.winfo_screenheight() - height - 8),
+        )
+        self.assertNotEqual(rect_x, 300)
+
     def test_the_draft_notice_recentres_when_the_warning_closes(self):
         warning_window, draft_window = self.place_both()
         placed = _notice_box(draft_window)[2]
