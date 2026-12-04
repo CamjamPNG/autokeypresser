@@ -11,6 +11,26 @@ published GitHub release notes and the repository history.
 
 ### Added
 
+- The last recording now survives closing the window. Stopping a recording writes the
+  take to `~/.autokeypresser/.recording-draft.akp` through the same `save_macro` the
+  Save button uses, so the draft is an ordinary `.akp` the existing loader reads, and
+  the next launch offers it back in a notice that names how many actions it holds. The
+  notice appears once per launch, never takes the keyboard, and is closed by its own
+  buttons or Escape. Declining with "Not now" keeps the draft rather than deleting it,
+  because the draft is the only copy of that take. The draft goes away when the take is
+  saved under a name or replaced by a new recording, and only then: a restore that is
+  never saved, or a `.akp` loaded from elsewhere, leaves it in place. Its name begins
+  with a dot, so a file picker's listing never offers it, and Save refuses to write to
+  that path even when the name is typed into the dialog — a restored take can never be
+  mistaken for a saved file, and a cancelled save writes nothing. The write goes through
+  a temporary file in the same directory and `os.replace`, so a crash or a full disk
+  mid-write leaves the previous draft intact instead of a truncated file the checksum
+  would reject; an empty take is not written at all, so stopping a recording the instant
+  it starts cannot wipe a larger draft from an earlier session. Closing the window while
+  a recording runs stops it first, which is the case that used to lose the take. A draft
+  that cannot be read is named in a notice with the loader's own reason and left on disk
+  rather than deleted or silently skipped. The file is written on the Tk thread, the same
+  thread that stops the recorder, and no new work touches the window from another thread.
 - A step count in the status line while a sequence runs, so a stalled profile says
   where it stopped instead of only how many actions landed. The engine's `status`
   message now carries the step's place in the pass and the pass's own length beside

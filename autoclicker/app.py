@@ -1,4 +1,5 @@
 import copy
+import pathlib
 import queue
 import sys
 import tkinter as tk
@@ -7,13 +8,19 @@ import threading
 import webbrowser
 
 from . import keys as keymod
-from .config import load_config, save_config
+from .config import load_config, macro_draft_path, save_config
 from .engine import PressEngine, PressSettings, run_actions
 from . import macro, preflight, profiles, themes
 from .profiles import load_profiles, save_profiles
 from . import updater
 
-APP_NAME = "AutoKeyPresser 2.0.12"
+APP_NAME = "AutoKeyPresser 2.0.13"
+
+# The notice that offers the last session's recording back, the one that says a
+# draft cannot be read, and the name a draft carries inside its own payload.
+DRAFT_TITLE = "An unsaved recording is waiting"
+DRAFT_BROKEN_TITLE = "The saved recording could not be read"
+DRAFT_NAME = "Unsaved recording"
 
 # The action card labels map onto the engine's input_type values. Drag is a mouse
 # action carrying a `"drag"` payload, so it reaches the engine as one.
@@ -451,6 +458,20 @@ def profile_hotkey_plan(toggle_combo, profiles_data):
     return bindings, notices
 
 
+def _is_draft_path(path):
+    """True when a chosen save target is the restore draft.
+
+    The draft's name starts with a dot, so a file picker's listing never offers
+    it, and this covers the one route a picker still has: that exact name typed
+    into the dialog. Saving onto the draft would replace the take it holds with
+    itself and report success.
+    """
+    try:
+        return pathlib.Path(path).resolve() == macro_draft_path().resolve()
+    except OSError:
+        return False
+
+
 class AutoClickerApp:
     def __init__(self, root):
         self.root = root
@@ -477,6 +498,10 @@ class AutoClickerApp:
         self.last_macro = []
         self.last_macro_name = ""
         self.macro_player = None
+        # Whether the take in the studio is the one the draft holds, so a save
+        # removes the draft only when it really has been saved under a name.
+        self.take_in_draft = False
+        self.draft_offered = False
         self.current_theme = self._theme_for_name(self.config.get("theme", "Aurora"))
         self.style = ttk.Style(self.root)
         self._switches = []
@@ -499,6 +524,9 @@ class AutoClickerApp:
         self.root.after(80, self._poll_queue)
         self.root.after(1200, self._check_for_updates)
         self.root.after(400, self._check_input_support)
+        # Late enough that the window is painted behind the notice, and after
+        # _load_macro_from_args has had its chance to fill the studio.
+        self.root.after(600, self._offer_draft)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -1170,7 +1198,7 @@ class AutoClickerApp:
         ttk.Label(footer, textvariable=self.status_var, style="Muted.TLabel").grid(
             row=0, column=1, sticky="w"
         )
-        ttk.Label(footer, text="v2.0.12  •  local by design", style="Quiet.TLabel").grid(
+        ttk.Label(footer, text="v2.0.13  •  local by design", style="Quiet.TLabel").grid(
             row=0, column=2, sticky="e"
         )
 
@@ -2471,6 +2499,10 @@ class AutoClickerApp:
     # ------------------------------------------------------------------ close
     def _on_close(self):
         try:
+            # A recording still running when the window closes is a take with
+            # nowhere else to go, so it is stopped - and its draft written -
+            # while the widgets still exist.
+            self._stop_record()
             self._stop()
             try:
                 save_config(self._collect_config())
@@ -2521,7 +2553,155 @@ class AutoClickerApp:
         self.last_macro_name = ""
         self.recorder = None
         self.record_button.config(text="Record", style="Record.TButton")
-        self.macro_status_var.set("Recorded %d actions" % len(self.last_macro))
+        problem = self._write_draft(self.last_macro)
+        line = "Recorded %d actions" % len(self.last_macro)
+        if not self.last_macro:
+            self.macro_status_var.set(line)
+        elif problem:
+            self.macro_status_var.set("%s · draft not saved (%s)" % (line, problem))
+        else:
+            self.macro_status_var.set("%s · draft saved" % line)
+
+    def _write_draft(self, actions):
+        """Keep the take on disk so closing the window cannot lose it.
+
+        Called on the Tk thread, where recording stops, and it touches no widget
+        while it runs, so nothing reaches the window from another thread. An
+        empty take is left out on purpose: writing one would replace a larger
+        draft from an earlier session with nothing worth restoring. Returns the
+        reason the draft was not written, or an empty string when it was.
+        """
+        if not actions:
+            self.take_in_draft = False
+            return ""
+        try:
+            macro.save_macro_atomic(actions, macro_draft_path(), name=DRAFT_NAME)
+        except OSError as exc:
+            # The take is still in the studio, so Save can still keep it.
+            self.take_in_draft = False
+            return getattr(exc, "strerror", None) or str(exc)
+        self.take_in_draft = True
+        return ""
+
+    def _discard_draft(self):
+        """Remove the draft once a named save holds its take.
+
+        A draft that is already gone is not an error, and one that cannot be
+        removed is not worth a dialog: the take it holds has just been saved.
+        """
+        try:
+            macro_draft_path().unlink()
+        except OSError:
+            pass
+        self.take_in_draft = False
+
+    def _offer_draft(self):
+        """Offer the take the last session left behind, once per launch.
+
+        Declining keeps the draft for the next launch rather than deleting it:
+        the draft is the only copy of that take, and a user who is busy at
+        startup should not have to lose it to a misplaced click.
+        """
+        if self.draft_offered or self.last_macro:
+            return
+        self.draft_offered = True
+        path = macro_draft_path()
+        try:
+            payload = macro.load_macro(path)
+        except FileNotFoundError:
+            return
+        except macro.MacroFormatError as exc:
+            self._report_broken_draft(path, str(exc))
+            return
+        except OSError as exc:
+            self._report_broken_draft(path, str(exc))
+            return
+        actions = payload["actions"]
+        if not actions:
+            return
+        count = len(actions)
+        message = (
+            "The last session recorded %d action%s and closed before %s saved."
+            "\n\nRestore %s into the macro studio?"
+            % (
+                count,
+                "" if count == 1 else "s",
+                "it was" if count == 1 else "they were",
+                "it" if count == 1 else "them",
+            )
+        )
+
+        def restore():
+            window.destroy()
+            self._restore_draft(actions)
+
+        window = self._draft_notice(
+            DRAFT_TITLE,
+            message,
+            [
+                ("Restore", restore, "Primary.TButton"),
+                ("Not now", lambda: window.destroy(), "Ghost.TButton"),
+            ],
+        )
+
+    def _restore_draft(self, actions):
+        """Put the draft back in the studio as unsaved work.
+
+        The name stays empty and take_in_draft stays true, so Save still asks
+        for a file name and only a save under one removes the draft.
+        """
+        self.last_macro = list(actions)
+        self.last_macro_name = ""
+        self.take_in_draft = True
+        self.macro_status_var.set(
+            "Restored draft (%d actions) - save it under a name" % len(self.last_macro)
+        )
+
+    def _report_broken_draft(self, path, reason):
+        """Name a draft that cannot be read instead of restoring it or saying nothing.
+
+        The file is left alone: whatever is in it is the only copy, and a program
+        that cannot read a file is in no position to delete it. The notice comes
+        back on the next launch, at most once per session, so clearing it stays a
+        deliberate act.
+        """
+        self.macro_status_var.set("The saved recording could not be read")
+        window = self._draft_notice(
+            DRAFT_BROKEN_TITLE,
+            "The recording AutoKeyPresser kept from the last session cannot be"
+            " restored: %s\n\nIt is left at %s in case you want to look at it."
+            % (reason, path),
+            [("Dismiss", lambda: window.destroy(), "Primary.TButton")],
+        )
+
+    def _draft_notice(self, title, message, buttons):
+        """One notice beside the window: not modal, and closed by Escape too."""
+        window = tk.Toplevel(self.root)
+        window.title(title)
+        window.configure(bg=self.current_theme["colors"]["window"])
+        window.resizable(False, False)
+        window.transient(self.root)
+
+        body = ttk.Frame(window, style="App.TFrame", padding=24)
+        body.pack(fill="both", expand=True)
+        body.grid_columnconfigure(0, weight=1)
+        ttk.Label(body, text=title, style="Title.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 10)
+        )
+        ttk.Label(body, text=message, justify="left", wraplength=510).grid(
+            row=1, column=0, sticky="w"
+        )
+        row = ttk.Frame(body, style="App.TFrame")
+        row.grid(row=2, column=0, sticky="e", pady=(20, 0))
+        for column, (label, command, style) in enumerate(buttons):
+            ttk.Button(row, text=label, style=style, command=command).grid(
+                row=0, column=column, padx=(8, 0)
+            )
+        # Size to the wrapped text so a long reason is never clipped.
+        window.update_idletasks()
+        self._center_dialog(window, 560, window.winfo_reqheight())
+        window.bind("<Escape>", lambda _event: window.destroy())
+        return window
 
     def _play_macro(self):
         if self.macro_player and self.macro_player.running:
@@ -2565,11 +2745,22 @@ class AutoClickerApp:
         )
         if not path:
             return
+        if _is_draft_path(path):
+            messagebox.showwarning(
+                APP_NAME,
+                "That is where AutoKeyPresser keeps the draft from the last session,"
+                " not a macro you saved. Pick another name; the draft stays until"
+                " this take is saved under one.",
+            )
+            return
         try:
             macro.save_macro(self.last_macro, path)
-            self.macro_status_var.set("Macro saved")
         except OSError as exc:
             messagebox.showerror(APP_NAME, "Could not save macro:\n%s" % exc)
+            return
+        if self.take_in_draft:
+            self._discard_draft()
+        self.macro_status_var.set("Macro saved")
 
     def _convert_macro(self):
         """Fold the loaded or recorded macro into editable profile steps."""
@@ -2601,6 +2792,9 @@ class AutoClickerApp:
             return
         self.last_macro = payload["actions"]
         self.last_macro_name = str(payload.get("name") or "").strip()
+        # A named file replaces the take the draft holds; saving this one must
+        # not delete a draft of something else.
+        self.take_in_draft = False
         self.macro_status_var.set(
             "Loaded %s (%d actions)" % (payload.get("name", "macro"), len(self.last_macro))
         )

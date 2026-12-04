@@ -1,11 +1,14 @@
 import hashlib
 import json
 import math
+import os
 import platform
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pyautogui
 
@@ -228,6 +231,33 @@ def save_macro(actions, path, name="Shared macro"):
     checksum = hashlib.sha256(content).hexdigest().encode("ascii")
     with open(path, "wb") as handle:
         handle.write(content + b"\n" + checksum)
+
+
+def save_macro_atomic(actions, path, name="Shared macro"):
+    """Write a macro so a failed write cannot truncate the file already there.
+
+    The payload is built in memory and written to a temporary file in the
+    target's own directory, then renamed over the target with os.replace, which
+    is atomic within one filesystem. A crash or a full disk during the write
+    leaves the previous file exactly as it was instead of a half-written one
+    that the checksum would reject on the next launch.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _descriptor, temporary = tempfile.mkstemp(
+        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
+    )
+    os.close(_descriptor)
+    try:
+        save_macro(actions, temporary, name=name)
+        os.replace(temporary, path)
+    finally:
+        # After a successful replace the temporary name is already gone.
+        if os.path.exists(temporary):
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def load_macro(path):
