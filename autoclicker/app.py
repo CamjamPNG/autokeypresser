@@ -3076,7 +3076,11 @@ class AutoClickerApp:
             first = warnings[0]
             self.status_var.set(
                 "Theme not imported: %s on %s is %.2f:1"
-                % (first["foreground"], first["background"], first["ratio"])
+                % (
+                    first["foreground"],
+                    first["background"],
+                    themes.display_ratio(first["ratio"]),
+                )
             )
             return
         try:

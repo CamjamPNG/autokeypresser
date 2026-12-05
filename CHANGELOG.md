@@ -20,8 +20,10 @@ published GitHub release notes and the repository history.
   one, computed from sRGB-linearised relative luminance over the three body-text
   pairs the styles actually draw (`text` on `window`, `panel` and `input`), so the
   six built-in themes are untouched and a normal import raises no prompt. Only
-  imports are measured: launching, switching between installed themes and the
-  `--theme` argument skip the check.
+  **Import...** is measured: switching between installed themes, the remembered
+  theme at startup and a `.akpt` path passed on the command line all skip the
+  check. The ratio a user is shown is floored, so a failing pair always reads
+  below 4.5:1 rather than rounding up to it.
 
 - The last recording now survives closing the window. Stopping a recording writes the
   take to `~/.autokeypresser/.recording-draft.akp` through the same `save_macro` the

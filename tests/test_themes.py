@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from autoclicker import themes
 
@@ -120,6 +121,52 @@ class ContrastTests(unittest.TestCase):
         theme["colors"]["muted_text"] = "#14171e"
 
         self.assertEqual(themes.contrast_warnings(theme), [])
+
+    def test_a_pair_just_under_the_ratio_is_reported_under_it(self):
+        # 4.4954:1 on white, which %.2f would print as a passing "4.50:1".
+        theme = themes.make_theme("Classic Gray")
+        theme["name"] = "Edge"
+        theme["colors"]["text"] = "#707973"
+        for background in ("window", "panel", "input"):
+            theme["colors"][background] = "#ffffff"
+
+        warnings = themes.contrast_warnings(theme)
+        message = themes.contrast_warning_message(theme, warnings)
+
+        self.assertAlmostEqual(warnings[0]["ratio"], 4.4954, places=4)
+        self.assertLess(themes.display_ratio(warnings[0]["ratio"]), 4.5)
+        self.assertIn("4.49:1 (needs 4.5:1)", message)
+        self.assertNotIn("4.50:1", message)
+
+    def test_a_pair_at_the_ratio_is_not_a_warning(self):
+        theme = themes.make_theme("Classic Gray")
+        theme["colors"]["panel"] = "#ffffff"
+        with mock.patch.object(themes, "contrast_ratio", return_value=4.5):
+            self.assertEqual(themes.contrast_warnings(theme), [])
+        with mock.patch.object(themes, "contrast_ratio", return_value=4.4999):
+            self.assertEqual(len(themes.contrast_warnings(theme)), 3)
+
+    def test_colours_either_side_of_the_ratio_are_classified_by_the_maths(self):
+        theme = themes.make_theme("Classic Gray")
+        theme["colors"]["panel"] = "#ffffff"
+        theme["colors"]["window"] = "#ffffff"
+        theme["colors"]["input"] = "#ffffff"
+        theme["colors"]["text"] = "#767676"
+        self.assertEqual(themes.contrast_warnings(theme), [])
+
+        theme["colors"]["text"] = "#777777"
+        self.assertEqual(len(themes.contrast_warnings(theme)), 3)
+
+    def test_a_theme_that_only_fails_in_its_fields_names_the_input_pair(self):
+        theme = themes.make_theme("Classic Gray")
+        theme["colors"]["text"] = "#191c24"
+        theme["colors"]["input"] = "#2b2b2b"
+
+        warnings = themes.contrast_warnings(theme)
+
+        self.assertEqual([warning["background"] for warning in warnings], ["input"])
+        self.assertEqual(warnings[0]["foreground"], "text")
+        self.assertEqual(warnings[0]["label"], "field text")
 
     def test_the_message_names_the_pair_its_colours_and_its_ratio(self):
         theme = themes.make_theme("Classic Gray")
