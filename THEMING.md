@@ -59,3 +59,8 @@ Use **Export...** to save a theme, then send the `.akpt` file to another
 AutoKeyPresser user. They can use **Import...** to validate and install it.
 The checksum protects file integrity. It is not encryption and should not be
 used to store secrets.
+
+Import also measures contrast, because a readable colour is not the same thing
+as a legible one. If `text` on `window`, `panel` or `input` falls below the WCAG
+2.1 ratio of 4.5:1, the import names that pair and its ratio and asks before
+applying the theme; the file format itself is unchanged.
