@@ -16,6 +16,7 @@ from autoclicker import keys
 from autoclicker import macro as macro_module
 from autoclicker import preflight
 from autoclicker import profiles as profiles_module
+from autoclicker import themes as themes_module
 from autoclicker import updater
 from autoclicker.app import (
     APP_NAME,
@@ -2440,8 +2441,8 @@ class ConvertedSingleStepLoadTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_app_reports_the_version_the_updater_checks(self):
-        self.assertEqual(updater.CURRENT_VERSION, "2.0.13")
-        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.13")
+        self.assertEqual(updater.CURRENT_VERSION, "2.0.14")
+        self.assertEqual(APP_NAME, "AutoKeyPresser 2.0.14")
 
 
 class UpdaterTests(unittest.TestCase):
@@ -3715,3 +3716,135 @@ class DragCardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ThemeImportContrastTests(unittest.TestCase):
+    """A low-contrast .akpt asks first; declining leaves everything as it was."""
+
+    def setUp(self):
+        try:
+            self.root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest("Tk display unavailable: %s" % exc)
+        self.addCleanup(self.root.destroy)
+        self.root.withdraw()
+        self.directory = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        self.themes_dir = self.directory / "themes"
+        patcher = mock.patch.multiple(
+            config_module,
+            CONFIG_DIR=self.directory,
+            CONFIG_FILE=self.directory / "config.json",
+            LEGACY_CONFIG_FILE=self.directory / "legacy.json",
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        theme_patcher = mock.patch.object(themes_module, "THEME_DIR", self.themes_dir)
+        theme_patcher.start()
+        self.addCleanup(theme_patcher.stop)
+        with mock.patch.object(app_module.AutoClickerApp, "_start_hotkey_listener"), \
+             mock.patch.object(app_module.AutoClickerApp, "_check_for_updates"):
+            self.app = app_module.AutoClickerApp(self.root)
+
+    def theme_file(self, name, colors):
+        theme = themes_module.make_theme("Classic Gray")
+        theme["name"] = name
+        theme["colors"].update(colors)
+        path = self.directory / (name.replace(" ", "_") + ".akpt")
+        themes_module.save_theme(theme, path)
+        return path
+
+    def unreadable(self):
+        return self.theme_file("Dim", {"text": "#1b1e26", "panel": "#191c24"})
+
+    def readable(self):
+        return self.theme_file("Daylight", {"text": "#111827", "panel": "#ffffff"})
+
+    def import_theme(self, path, answer=True):
+        with mock.patch.object(app_module, "filedialog") as dialog, \
+             mock.patch.object(app_module, "messagebox") as box:
+            dialog.askopenfilename.return_value = str(path)
+            box.askyesno.return_value = answer
+            self.app._import_theme()
+        return box
+
+    def saved_themes(self):
+        if not self.themes_dir.exists():
+            return []
+        return sorted(path.name for path in self.themes_dir.glob("*.akpt"))
+
+    def test_a_low_contrast_import_names_the_pair_and_asks(self):
+        box = self.import_theme(self.unreadable())
+
+        box.askyesno.assert_called_once()
+        self.assertEqual(box.askyesno.call_args.args[0], APP_NAME)
+        self.assertEqual(box.askyesno.call_args.kwargs["default"], "no")
+        message = box.askyesno.call_args.args[1]
+        self.assertIn("panel and card text", message)
+        self.assertIn("text #1b1e26 on panel #191c24", message)
+        self.assertIn("1.02:1 (needs 4.5:1)", message)
+
+    def test_declining_leaves_the_previous_theme_and_writes_nothing(self):
+        before = dict(self.app.current_theme["colors"])
+
+        self.import_theme(self.unreadable(), answer=False)
+
+        self.assertEqual(self.app.current_theme["name"], "Aurora")
+        self.assertEqual(self.app.current_theme["colors"], before)
+        self.assertEqual(self.app.theme_var.get(), "Aurora")
+        self.assertEqual(self.saved_themes(), [])
+        self.assertEqual(self.app.config.get("theme"), "Aurora")
+        self.assertTrue(
+            self.app.status_var.get().startswith("Theme not imported:")
+        )
+        self.assertIn("text on panel is 1.02:1", self.app.status_var.get())
+
+    def test_importing_anyway_applies_and_saves_the_theme(self):
+        path = self.unreadable()
+
+        self.import_theme(path, answer=True)
+
+        self.assertEqual(self.app.current_theme["name"], "Dim")
+        self.assertEqual(self.app.current_theme["colors"]["panel"], "#191c24")
+        self.assertEqual(self.app.theme_var.get(), "Dim")
+        self.assertEqual(self.saved_themes(), ["Dim.akpt"])
+        self.assertEqual(self.app.config.get("theme"), "Dim")
+        self.assertEqual(self.app.status_var.get(), "Theme imported: Dim.akpt")
+
+    def test_importing_anyway_applies_the_theme_unchanged(self):
+        path = self.unreadable()
+        expected = themes_module.load_theme(path)
+
+        self.import_theme(path, answer=True)
+
+        self.assertEqual(dict(self.app.current_theme), expected)
+        self.assertEqual(
+            self.app.root.cget("bg"), expected["colors"]["window"]
+        )
+
+    def test_a_readable_import_never_asks(self):
+        self.import_theme(self.readable())
+
+        box = self.import_theme(self.readable())
+        box.askyesno.assert_not_called()
+        self.assertEqual(self.app.current_theme["name"], "Daylight")
+        self.assertEqual(self.saved_themes(), ["Daylight.akpt"])
+
+    def test_a_built_in_theme_needs_no_prompt(self):
+        with mock.patch.object(app_module, "messagebox") as box:
+            for name in themes_module.theme_names():
+                self.app._apply_theme(name)
+
+        box.askyesno.assert_not_called()
+        self.assertEqual(self.app.current_theme["name"], themes_module.theme_names()[-1])
+
+    def test_the_prompt_lists_every_failing_pair_worst_first(self):
+        path = self.theme_file(
+            "Two Fails", {"text": "#191c24", "panel": "#141720", "window": "#2c3240"}
+        )
+
+        box = self.import_theme(path, answer=False)
+
+        message = box.askyesno.call_args.args[1]
+        self.assertEqual(message.count("- "), 2)
+        self.assertLess(message.index("panel and card text"), message.index("window text"))

@@ -11,6 +11,18 @@ published GitHub release notes and the repository history.
 
 ### Added
 
+- Importing a `.akpt` theme now measures its contrast before it is applied. A theme
+  whose text is hard to read on the window, on a panel, or in a field is named by
+  colour pair with its ratio — `panel and card text: text #1b1e26 on panel #191c24,
+  1.02:1 (needs 4.5:1)` — and the import asks first. Declining keeps the current
+  theme and writes nothing, not even the saved copy the import would have made;
+  importing anyway applies the theme exactly as before. The ratio is the WCAG 2.1
+  one, computed from sRGB-linearised relative luminance over the three body-text
+  pairs the styles actually draw (`text` on `window`, `panel` and `input`), so the
+  six built-in themes are untouched and a normal import raises no prompt. Only
+  imports are measured: launching, switching between installed themes and the
+  `--theme` argument skip the check.
+
 - The last recording now survives closing the window. Stopping a recording writes the
   take to `~/.autokeypresser/.recording-draft.akp` through the same `save_macro` the
   Save button uses, so the draft is an ordinary `.akp` the existing loader reads, and

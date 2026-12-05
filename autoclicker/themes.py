@@ -62,8 +62,100 @@ BUILTIN_THEMES = {
 }
 
 
+# WCAG 2.1 ratios: 1.4.3 wants 4.5:1 for normal text and 3:1 for text that is
+# 18 pt, or 14 pt bold, and larger. The window draws every label at 8-15 pt
+# except the 21 pt bold title, so the normal-text ratio is the one that applies
+# to the pairs below; the large-text ratio is here for callers that need it.
+CONTRAST_NORMAL_TEXT = 4.5
+CONTRAST_LARGE_TEXT = 3.0
+
+# The pairs the app draws body text in where both sides are theme colours, read
+# off the styles in app._configure_styles: "TLabel"/"Title.TLabel" put text on
+# window, "CardTitle.TLabel"/"CardLabel.TLabel" put text on panel, and
+# "TEntry"/"TSpinbox"/"TCombobox" put text on input. "Title.TLabel" is the only
+# large text and it uses the text/window pair, so holding every pair to the
+# normal ratio covers it too. Secondary (muted_text) and accent label pairs are
+# not enforced here: some built-in themes sit just under 4.5:1 on those, so they
+# would report the app's own themes as unreadable.
+TEXT_PAIRS = (
+    ("text", "window", "window text"),
+    ("text", "panel", "panel and card text"),
+    ("text", "input", "field text"),
+)
+
+
 class ThemeFormatError(ValueError):
     pass
+
+
+def _linear_channel(value):
+    channel = int(value, 16) / 255.0
+    if channel <= 0.04045:
+        return channel / 12.92
+    return ((channel + 0.055) / 1.055) ** 2.4
+
+
+def relative_luminance(color):
+    """WCAG 2.1 relative luminance of a #rrggbb colour."""
+    if not _HEX.match(str(color)):
+        raise ThemeFormatError("Invalid color: %s" % color)
+    red, green, blue = (color[1:3], color[3:5], color[5:7])
+    return (
+        0.2126 * _linear_channel(red)
+        + 0.7152 * _linear_channel(green)
+        + 0.0722 * _linear_channel(blue)
+    )
+
+
+def contrast_ratio(color_a, color_b):
+    """WCAG 2.1 contrast ratio, from 1.0 for identical colours to 21.0."""
+    first = relative_luminance(color_a)
+    second = relative_luminance(color_b)
+    lighter, darker = max(first, second), min(first, second)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def contrast_warnings(theme):
+    """Text pairs in the theme that fall below WCAG AA, worst ratio first."""
+    colors = validate_theme(theme)["colors"]
+    warnings = []
+    for foreground, background, label in TEXT_PAIRS:
+        ratio = contrast_ratio(colors[foreground], colors[background])
+        if ratio < CONTRAST_NORMAL_TEXT:
+            warnings.append(
+                {
+                    "foreground": foreground,
+                    "background": background,
+                    "label": label,
+                    "foreground_color": colors[foreground],
+                    "background_color": colors[background],
+                    "ratio": ratio,
+                    "required": CONTRAST_NORMAL_TEXT,
+                }
+            )
+    warnings.sort(key=lambda warning: warning["ratio"])
+    return warnings
+
+
+def contrast_warning_message(theme, warnings):
+    """Dialog text naming every failing pair, its colours and its ratio."""
+    name = str(theme.get("name") or "This theme")
+    lines = ["Theme '%s' would be hard to read.\n" % name]
+    for warning in warnings:
+        lines.append(
+            "- %s: %s %s on %s %s, %.2f:1 (needs %.1f:1)"
+            % (
+                warning["label"],
+                warning["foreground"],
+                warning["foreground_color"],
+                warning["background"],
+                warning["background_color"],
+                warning["ratio"],
+                warning["required"],
+            )
+        )
+    lines.append("\nImport it anyway?")
+    return "\n".join(lines)
 
 
 def theme_names():

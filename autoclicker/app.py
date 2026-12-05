@@ -14,7 +14,7 @@ from . import macro, preflight, profiles, themes
 from .profiles import load_profiles, save_profiles
 from . import updater
 
-APP_NAME = "AutoKeyPresser 2.0.13"
+APP_NAME = "AutoKeyPresser 2.0.14"
 
 # The notice that offers the last session's recording back, the one that says a
 # draft cannot be read, and the name a draft carries inside its own payload.
@@ -1211,7 +1211,7 @@ class AutoClickerApp:
         ttk.Label(footer, textvariable=self.status_var, style="Muted.TLabel").grid(
             row=0, column=1, sticky="w"
         )
-        ttk.Label(footer, text="v2.0.13  •  local by design", style="Quiet.TLabel").grid(
+        ttk.Label(footer, text="v2.0.14  •  local by design", style="Quiet.TLabel").grid(
             row=0, column=2, sticky="e"
         )
 
@@ -3049,6 +3049,12 @@ class AutoClickerApp:
         ).pack(side="right")
         win.bind("<Escape>", lambda _event: win.destroy())
 
+    def _theme_dialog_parent(self):
+        picker = getattr(self, "theme_picker", None)
+        if picker is not None and picker.winfo_exists():
+            return picker.winfo_toplevel()
+        return self.root
+
     def _import_theme(self):
         path = filedialog.askopenfilename(
             filetypes=[("AutoKeyPresser Theme", "*.akpt"), ("All files", "*.*")]
@@ -3057,6 +3063,23 @@ class AutoClickerApp:
             return
         try:
             theme = themes.load_theme(path)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(APP_NAME, "Could not import theme:\n%s" % exc)
+            return
+        warnings = themes.contrast_warnings(theme)
+        if warnings and not messagebox.askyesno(
+            APP_NAME,
+            themes.contrast_warning_message(theme, warnings),
+            default="no",
+            parent=self._theme_dialog_parent(),
+        ):
+            first = warnings[0]
+            self.status_var.set(
+                "Theme not imported: %s on %s is %.2f:1"
+                % (first["foreground"], first["background"], first["ratio"])
+            )
+            return
+        try:
             saved = themes.save_user_theme(theme)
         except (OSError, ValueError) as exc:
             messagebox.showerror(APP_NAME, "Could not import theme:\n%s" % exc)
